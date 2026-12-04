@@ -7,7 +7,7 @@ source.include_exts = py,png
 source.include_patterns = assets/*.png
 source.exclude_dirs = build,dist,bin,.buildozer,.github,__pycache__,tools,android
 source.exclude_patterns = trap_legofan_family.spec
-version = 2.1.0
+version = 2.1.1
 # metered-realtime + websockets give online play through the Metered relay.
 # (The direct WebRTC link needs aiortc, which does not build for Android; the
 #  game detects that and stays on the relay, so Android <-> PC cross-play works.)
