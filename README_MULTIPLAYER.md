@@ -9,10 +9,13 @@ together, and move on to the next house together.
 2. One player chooses **HOST ONLINE GAME**. A six-character room code appears and is
    copied to the clipboard.
 3. Send that code to your friend. They choose **JOIN ONLINE GAME** and type (or
-   CTRL+V) the code.
+   CTRL+V / PASTE) the code.
 4. The game starts for both as soon as you're connected. The host can also press
-   **ENTER** to start right away; the friend can join the running game later with the
-   same code (it stays in the bottom-left corner of the host's screen).
+   **START NOW** (or ENTER) to start right away; the friend can join the running game
+   later with the same code (it stays in the bottom-left corner of the host's screen).
+
+Phones and PCs can play together: an Android player can host or join a PC player's
+room and the other way round.
 
 What is shared and what is yours:
 
@@ -28,14 +31,17 @@ beaten. If both players are down, the run is lost and either player can press **
 for a new run. If your friend leaves, you keep playing solo.
 
 The bottom-left badge shows the connection: **Direct** (peer-to-peer WebRTC) or
-**Relay** (through Metered, used while the direct link is being set up, or when a
-firewall blocks it) plus the ping.
+**Relay** (through Metered, used while the direct link is being set up, when a
+firewall blocks it, and whenever a phone is playing) plus the ping.
 
 ## How it works
 
 * **Metered Realtime** is used to find each other (room code → channel
   `trap-game-<code>`), for the handshake, and as a relay fallback.
 * Game traffic goes over a **direct WebRTC data channel** whenever it can be opened.
+* The Android version has no WebRTC library (aiortc does not build for Android), so
+  it plays over the Metered relay. The handshake says whether each side can do
+  WebRTC, so a PC playing with a phone does not try to open a direct link either.
 * The **host is the authority**: it runs the family AI, catches, LF1, and stage
   changes and sends a small snapshot ~15 times a second. The guest sends its position
   and requests (catch, attack, open door, next house, restart) that the host checks.
@@ -47,19 +53,11 @@ allow its channel access for `trap-game-*` with `subscribe`, `publish`, `presenc
 and `send` (`send` is required for the handshake and WebRTC negotiation). Keep the key
 publishable (`pk_live_`); never put an `sk_secret_` key in the game.
 
-## Install and run (Python 3.12 recommended on Windows)
+Relay play sends about 8 small messages a second from each player, which counts
+against the Metered account's message allowance.
 
-```powershell
-py -3.12 -m pip install -r requirements.txt
-py -3.12 trap_legofan_family.py
-```
+## Install, run and build
 
-## Build a Windows EXE
-
-```powershell
-py -3.12 -m pip install pyinstaller
-py -3.12 -m PyInstaller trap_legofan_family.spec
-```
-
-The build appears in `dist/trap_legofan_family/` — share the whole folder (zip it),
-not just the `.exe`, because the WebRTC libraries live next to it.
+See [README.md](README.md) for running from source and building the Windows exe and
+the Android APK. Share the whole `dist/trap_legofan_family/` folder (zip it), not just
+the `.exe`, because the WebRTC libraries live next to it.

@@ -1,0 +1,87 @@
+# Builds the Windows game (zip with the .exe) and the Android APK.
+# Download them from the run's "Artifacts" section. Pushing a tag like v2.1.0
+# also attaches both files to a GitHub release.
+name: Build Windows and Android
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+      - name: Smoke test (no window)
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: python -c "import trap_legofan_family as t, p2p_client as p; print('game', t.APP_VERSION, 'online', p.online_available(), 'webrtc', p.WEBRTC_AVAILABLE)"
+      - name: Build the exe
+        run: python -m PyInstaller --noconfirm trap_legofan_family.spec
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path dist/trap_legofan_family -DestinationPath TrapLF1-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrapLF1-Windows
+          path: TrapLF1-Windows.zip
+
+  android:
+    name: Android (.apk)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool libltdl-dev pkg-config cmake \
+            zip unzip zlib1g-dev libffi-dev libssl-dev gettext autopoint
+      - name: Install buildozer
+        run: python -m pip install buildozer==1.6.0 cython==0.29.37 setuptools
+      - name: Cache Android SDK/NDK and builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-${{ runner.os }}-${{ hashFiles('buildozer.spec', 'android/recipes/**') }}
+      - name: Build the APK
+        run: yes | buildozer android debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrapLF1-Android
+          path: bin/*.apk
+
+  release:
+    name: Attach to release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            TrapLF1-Windows/*.zip
+            TrapLF1-Android/*.apk

@@ -9,12 +9,17 @@ How it works
   can flow. They go over Metered relay first, and switch to a direct WebRTC data
   channel once it opens. If WebRTC can never connect (strict NAT / firewall) the
   game simply keeps using the relay, at a lower send rate.
+* Where the WebRTC library (aiortc) is not installed - the Android build - the
+  session runs in relay-only mode on the plain signalling client. The handshake
+  tells the other side, so a PC playing with a phone does not try WebRTC either.
 
 The game thread only ever touches ``send()``, ``poll()``, ``close()`` and a few
 read-only attributes; all networking runs on a private asyncio thread.
 """
 import asyncio
+import importlib.util
 import json
+import os
 import queue
 import secrets
 import threading
@@ -40,6 +45,8 @@ try:
     from metered_realtime import (
         MeteredPeer, PeerJoined, PeerLeft, StateChange, Data, FatalError,
         DataChannel, DataChannelOpened, DCOpen, DCClose, DCMessage,
+        SignallingClient, SubscribeOptions, Connected, Presence, Direct,
+        Disconnected, ServerError,
     )
     SDK_ERROR = ""
 except Exception as exc:  # pragma: no cover - depends on the install
@@ -47,8 +54,38 @@ except Exception as exc:  # pragma: no cover - depends on the install
     SDK_ERROR = f"Online play needs the Metered SDK ({exc.__class__.__name__}). Run: py -m pip install -r requirements.txt"
 
 
+def _webrtc_available():
+    if os.environ.get("TRAP_NO_WEBRTC") == "1":
+        return False
+    try:
+        return importlib.util.find_spec("aiortc") is not None
+    except Exception:
+        return False
+
+
+# Direct WebRTC links need aiortc (desktop). Without it the game plays over the relay.
+WEBRTC_AVAILABLE = MeteredPeer is not None and _webrtc_available()
+
+_FATAL_SERVER_CODES = {
+    "account_suspended", "channel_not_authorized", "action_not_permitted",
+    "invalid_token", "token_expired",
+}
+
+
 def online_available():
     return MeteredPeer is not None
+
+
+class _RelayRemote:
+    """Stand-in for ``RemotePeer`` in relay-only mode: just server-routed sends."""
+    polite = True   # never opens a WebRTC data channel
+
+    def __init__(self, client, peer_id):
+        self._client = client
+        self.id = peer_id
+
+    async def send(self, data):
+        await self._client.send(self.id, data)
 
 
 def new_room_code():
@@ -124,6 +161,7 @@ class P2PSession:
         self.partner = None          # {"id", "name", "character"} after the handshake
         self.link = "none"           # "none" | "relay" | "direct"
         self.ping_ms = None
+        self.rtc = WEBRTC_AVAILABLE  # False: relay-only (no aiortc, e.g. Android)
 
         self._incoming = queue.Queue()
         self._out_lock = threading.Lock()
@@ -132,6 +170,9 @@ class P2PSession:
         self._peer = None
         self._remotes = {}           # metered peer id -> RemotePeer
         self._partner_peer = None    # RemotePeer of the accepted partner
+        self._partner_rtc = False    # partner can do WebRTC too
+        self._own_id = None          # our Metered peer id (relay-only mode)
+        self._channel = None
         self._dc = None              # DataChannel wrapper to the partner
         self._pending_raw = {}       # data channels that arrived before the handshake
         self._last_ping = 0.0
@@ -186,7 +227,7 @@ class P2PSession:
             self._fail(SDK_ERROR)
             return
         try:
-            asyncio.run(self._run())
+            asyncio.run(self._run() if self.rtc else self._run_relay_only())
         except Exception as exc:
             self._fail(f"Online error: {exc}")
 
@@ -211,6 +252,31 @@ class P2PSession:
             self._fail(self._friendly_error(exc))
             await self._safe_close(peer)
             return
+        await self._main_loop()
+        await self._safe_close(peer)
+
+    async def _run_relay_only(self):
+        client = SignallingClient(api_key=METERED_API_KEY)
+        self._peer = client
+        self._channel = CHANNEL_PREFIX + self.room.lower()
+        client.on(Connected, self._on_connected_relay)
+        client.on(Presence, self._on_presence_relay)
+        client.on(Direct, self._on_direct_relay)
+        client.on(ServerError, self._on_server_error_relay)
+        client.on(Disconnected, self._on_disconnected_relay)
+
+        self.status = "Connecting to the online service..."
+        try:
+            await client.connect()
+            await client.subscribe(self._channel, SubscribeOptions())
+        except Exception as exc:
+            self._fail(self._friendly_error(exc))
+            await self._safe_close(client)
+            return
+        await self._main_loop()
+        await self._safe_close(client)
+
+    async def _main_loop(self):
         joined_at = time.time()
         if self.partner is None:
             self.status = "Waiting for a friend to join..." if self.is_host else "Looking for the host..."
@@ -229,14 +295,47 @@ class P2PSession:
             await self._flush(now)
             await asyncio.sleep(0.01)
         await self._flush(time.time(), force=True)
-        await self._safe_close(peer)
 
     @staticmethod
     async def _safe_close(peer):
         try:
-            await asyncio.wait_for(peer.close("game closed"), timeout=3)
+            if isinstance(peer, SignallingClient):
+                await asyncio.wait_for(peer.close(1000, "game closed"), timeout=3)
+            else:
+                await asyncio.wait_for(peer.close("game closed"), timeout=3)
         except Exception:
             pass
+
+    # ── relay-only mode (plain signalling client) ────────────────────────────
+    def _on_connected_relay(self, ev):
+        self._own_id = ev.peer_id
+
+    def _on_presence_relay(self, ev):
+        if ev.channel != self._channel:
+            return
+        for p in ev.joined:
+            if p.peer_id != self._own_id and p.peer_id not in self._remotes:
+                self._remote_joined(_RelayRemote(self._peer, p.peer_id))
+        for p in ev.left:
+            remote = self._remotes.get(p.peer_id)
+            if remote is not None:
+                self._remote_left(remote)
+
+    def _on_direct_relay(self, ev):
+        data = ev.data
+        # Only our own game messages ("t" key); WebRTC signals and SDK metadata
+        # from a desktop peer are ignored.
+        if not isinstance(data, dict) or "t" not in data:
+            return
+        self._on_relay_data(ev)
+
+    def _on_server_error_relay(self, ev):
+        if ev.code in _FATAL_SERVER_CODES:
+            self._fail(self._friendly_error(ev.code))
+
+    def _on_disconnected_relay(self, ev):
+        if not ev.will_reconnect and not self.closed:
+            self._fail("Lost the connection to the online service.")
 
     @staticmethod
     def _friendly_error(err):
@@ -256,21 +355,26 @@ class P2PSession:
         return {
             "t": kind, "game": GAME_ID, "v": PROTOCOL_VERSION,
             "id": self.client_id, "role": "host" if self.is_host else "guest",
-            "name": self.name, "character": self.character,
+            "name": self.name, "character": self.character, "rtc": self.rtc,
         }
 
     # ── presence ─────────────────────────────────────────────────────────────
     def _on_peer_joined(self, ev):
         remote = ev.peer
-        self._remotes[remote.id] = remote
         remote.on(DataChannelOpened, lambda e, r=remote: self._on_remote_channel(r, e.channel))
         remote.on(StateChange, lambda e, r=remote: self._on_remote_state(r, e))
+        self._remote_joined(remote)
+
+    def _remote_joined(self, remote):
+        self._remotes[remote.id] = remote
         if not self.is_host and self.partner is None:
             self.status = "Found a player, saying hello..."
             asyncio.ensure_future(self._relay_send(remote, self._hello("hello")))
 
     def _on_peer_left(self, ev):
-        remote = ev.peer
+        self._remote_left(ev.peer)
+
+    def _remote_left(self, remote):
         self._remotes.pop(remote.id, None)
         if remote is self._partner_peer:
             self._drop_partner("Your friend left the game.")
@@ -296,7 +400,7 @@ class P2PSession:
     def _on_remote_state(self, remote, ev):
         # After a network hiccup the old data channel is dead: the side that
         # created it opens a fresh one.
-        if remote is self._partner_peer and ev.to == "connected":
+        if remote is self._partner_peer and ev.to == "connected" and self._direct_possible():
             if self._dc is None or self._dc.ready_state != "open":
                 self._open_channel(remote)
 
@@ -351,17 +455,23 @@ class P2PSession:
             "name": str(data.get("name") or "Friend")[:24],
             "character": data.get("character") if isinstance(data.get("character"), dict) else {},
         }
+        self._partner_rtc = data.get("rtc", True) is not False
         self.link = "relay"
         self._last_rx = time.time()
         self.status = f"Connected to {self.partner['name']}"
         raw = self._pending_raw.pop(remote.id, None)
         self._pending_raw.clear()
+        if not self._direct_possible():
+            return
         if raw is not None:
             self._wire_channel(remote, raw)
         else:
             self._open_channel(remote)
 
     # ── direct WebRTC channel ────────────────────────────────────────────────
+    def _direct_possible(self):
+        return self.rtc and self._partner_rtc
+
     def _open_channel(self, remote):
         # Perfect negotiation: exactly one side (the impolite one) creates it.
         if remote.polite:

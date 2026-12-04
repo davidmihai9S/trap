@@ -1,18 +1,35 @@
 """
 Trap LEGO FAN 1's Family – trap the family, escape the house, beat LF1, shop, repeat.
-Solo or online co-op (2 players).
+Solo or online co-op (2 players). Runs on Windows/Linux/macOS and Android.
 
     py -m pip install -r requirements.txt
     py trap_legofan_family.py
+
+Set TRAP_TOUCH=1 to try the phone layout (on-screen controls, bigger text) on a PC.
 """
 import pygame, sys, time, math, random, json, os, pathlib, shutil
 from collections import deque
+
+# ── Platform ──────────────────────────────────────────────────────────────────
+IS_ANDROID = (hasattr(sys, "getandroidapilevel") or "ANDROID_ARGUMENT" in os.environ
+              or "ANDROID_PRIVATE" in os.environ)
+# Touch-first layout: on-screen joystick/buttons and bigger text.
+BIG_UI = IS_ANDROID or os.environ.get("TRAP_TOUCH") == "1"
+FONT_SCALE = 1.3 if BIG_UI else 1.0
+if IS_ANDROID:
+    # The Back button arrives as a key press (handled like ESC) instead of closing the app.
+    os.environ.setdefault("SDL_ANDROID_TRAP_BACK_BUTTON", "1")
+    try:  # CA certificates for the secure connection to the online service
+        import certifi
+        os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    except Exception:
+        pass
 from p2p_client import (
     P2PSession, normalize_room_code, clipboard_copy, clipboard_paste,
     online_available, SDK_ERROR, ROOM_CODE_LEN,
 )
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 # ── Discord RPC ───────────────────────────────────────────────────────────────
 DISCORD_APP_ID = "1490446446208483471"
@@ -247,7 +264,10 @@ def num(v, default=0.0, lo=-5.0, hi=None):
     return max(lo, min(hi, f))
 
 # ── Save data ─────────────────────────────────────────────────────────────────
-SAVE_ROOT = pathlib.Path(os.environ.get("LOCALAPPDATA") or pathlib.Path.home()) / "TrapLEGOFANFamily"
+if IS_ANDROID and os.environ.get("ANDROID_PRIVATE"):
+    SAVE_ROOT = pathlib.Path(os.environ["ANDROID_PRIVATE"]) / "TrapLEGOFANFamily"
+else:
+    SAVE_ROOT = pathlib.Path(os.environ.get("LOCALAPPDATA") or pathlib.Path.home()) / "TrapLEGOFANFamily"
 SAVE_FILE = SAVE_ROOT / "save.json"
 INSTALL_PATH = pathlib.Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
 
@@ -345,26 +365,44 @@ def fit_rect(src_w, src_h, dst_w, dst_h):
 
 pygame.init()
 pygame.key.set_repeat(350, 35)
-_init_info = pygame.display.Info()
-_win_w, _win_h = clamp_window_size(min(WIN_W, _init_info.current_w - 80), min(WIN_H, _init_info.current_h - 120))
-window = pygame.display.set_mode((_win_w, _win_h), pygame.RESIZABLE)
+if IS_ANDROID:
+    window = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)   # whole screen, landscape
+else:
+    _init_info = pygame.display.Info()
+    _win_w, _win_h = clamp_window_size(min(WIN_W, _init_info.current_w - 80), min(WIN_H, _init_info.current_h - 120))
+    window = pygame.display.set_mode((_win_w, _win_h), pygame.RESIZABLE)
 screen = pygame.Surface((WIN_W, WIN_H)).convert()
 pygame.display.set_caption(f"Trap LEGO FAN 1's Family v{APP_VERSION}")
 clock  = pygame.time.Clock()
 
-def present():
+def present(overlay=None):
+    """Scale the game surface into the window (letterboxed) and show it.
+    ``overlay(window)`` draws on top in window pixels (the touch controls)."""
     ww, wh = window.get_size()
     rw, rh, ox, oy = fit_rect(WIN_W, WIN_H, ww, wh)
     window.fill((0, 0, 0))
     if (rw, rh) == (WIN_W, WIN_H):
         window.blit(screen, (ox, oy))
+    elif IS_ANDROID:  # plain scaling is much cheaper on a phone CPU
+        pygame.transform.scale(screen, (rw, rh), window.subsurface((ox, oy, rw, rh)))
     else:
         window.blit(pygame.transform.smoothscale(screen, (rw, rh)), (ox, oy))
+    if overlay is not None:
+        overlay(window)
     pygame.display.flip()
 
 def set_window_size(w, h):
     global window
+    if IS_ANDROID:  # fullscreen: just pick up the (possibly new) display surface
+        window = pygame.display.get_surface() or window
+        return
     window = pygame.display.set_mode(clamp_window_size(w, h), pygame.RESIZABLE)
+
+def game_rect_to_window(rect):
+    ww, wh = window.get_size()
+    rw, rh, ox, oy = fit_rect(WIN_W, WIN_H, ww, wh)
+    k = rw / WIN_W
+    return pygame.Rect(int(ox + rect.x * k), int(oy + rect.y * k), int(rect.w * k), int(rect.h * k))
 
 def window_to_game_pos(pos):
     ww, wh = window.get_size()
@@ -384,19 +422,32 @@ def quit_game(online=None):
         except Exception: pass
     sys.exit()
 
-try:
-    FNT_HUD   = pygame.font.SysFont("consolas", 17, bold=True)
-    FNT_SMALL = pygame.font.SysFont("consolas", 13)
-    FNT_POP   = pygame.font.SysFont("consolas", 22, bold=True)
-    FNT_BIG   = pygame.font.SysFont("consolas", 34, bold=True)
-    FNT_HUGE  = pygame.font.SysFont("consolas", 64, bold=True)
-    FNT_INPUT = pygame.font.SysFont("consolas", 26, bold=True)
-    FNT_TITLE = pygame.font.SysFont("consolas", 20, bold=True)
-    FNT_EXCL  = pygame.font.SysFont("consolas", 20, bold=True)
-    FNT_MED   = pygame.font.SysFont("consolas", 15, bold=True)
-except Exception:
-    f = pygame.font.Font(None, 24)
-    FNT_HUD=FNT_SMALL=FNT_POP=FNT_BIG=FNT_HUGE=FNT_INPUT=FNT_TITLE=FNT_EXCL=FNT_MED=f
+ANDROID_FONTS = ("/system/fonts/DroidSansMono.ttf", "/system/fonts/CutiveMono.ttf",
+                 "/system/fonts/RobotoMono-Regular.ttf", "/system/fonts/Roboto-Regular.ttf")
+
+def make_font(size, bold=False):
+    size = max(8, int(round(size * FONT_SCALE)))
+    try:
+        if IS_ANDROID:
+            for path in ANDROID_FONTS:
+                if os.path.exists(path):
+                    f = pygame.font.Font(path, size)
+                    f.bold = bold
+                    return f
+            return pygame.font.Font(None, int(size / 0.6875))  # pygame's built-in font
+        return pygame.font.SysFont("consolas", size, bold=bold)
+    except Exception:
+        return pygame.font.Font(None, int(size / 0.6875))
+
+FNT_HUD   = make_font(17, True)
+FNT_SMALL = make_font(13)
+FNT_POP   = make_font(22, True)
+FNT_BIG   = make_font(34, True)
+FNT_HUGE  = make_font(64, True)
+FNT_INPUT = make_font(26, True)
+FNT_TITLE = make_font(20, True)
+FNT_EXCL  = make_font(20, True)
+FNT_MED   = make_font(15, True)
 
 _text_cache = {}
 def text(font, msg, col):
@@ -411,6 +462,200 @@ def text(font, msg, col):
 
 def blit_center(surf, y):
     screen.blit(surf, (WIN_W // 2 - surf.get_width() // 2, y))
+
+# ── Touch controls (phones/tablets) ───────────────────────────────────────────
+_circle_cache = {}
+def _circle(radius, rgba, width=0):
+    key = (radius, rgba, width)
+    surf = _circle_cache.get(key)
+    if surf is None:
+        if len(_circle_cache) > 64:
+            _circle_cache.clear()
+        surf = pygame.Surface((radius * 2 + 2, radius * 2 + 2), pygame.SRCALPHA)
+        pygame.draw.circle(surf, rgba, (radius + 1, radius + 1), radius, width)
+        _circle_cache[key] = surf
+    return surf
+
+class TouchControls:
+    """Floating joystick (left half of the screen) and round action buttons
+    (bottom right), in window pixels so they can sit in the black side bars."""
+    STICK_DEADZONE = 0.18
+    SPRINT_AT = 0.97    # pushing the knob to the edge of the ring sprints
+
+    def __init__(self):
+        self.enabled = BIG_UI   # switched on by the first touch on any device
+        self.font = None
+        self.font_px = 0
+        self.buttons = []       # [(name, label, cx, cy, r)] of the current frame
+        self.reset()
+
+    def reset(self):
+        self.stick_id = None
+        self.base = self.knob = None
+        self.vec = (0.0, 0.0)
+        self.sprint = False
+        self.held = {}          # finger id -> button name
+
+    def _unit(self):
+        ww, wh = window.get_size()
+        return ww, wh, max(40.0, min(wh, ww * 0.6) / 10.0)
+
+    def set_buttons(self, items):
+        """items: [(name, label)] shown this frame, the first one in the corner."""
+        ww, wh, u = self._unit()
+        out = []
+        for i, (name, label) in enumerate(items[:2]):
+            r = int(u * (1.05 if i == 0 else 0.85))
+            cx = int(ww - u * 1.55)
+            cy = int(wh - u * 1.6) if i == 0 else int(wh - u * 4.15)
+            out.append((name, label, cx, cy, r))
+        self.buttons = out
+
+    def handle(self, e):
+        """Feed one FINGER* event; returns the action names it triggered."""
+        ww, wh, u = self._unit()
+        x, y = e.x * ww, e.y * wh
+        fid = e.finger_id
+        if e.type == pygame.FINGERDOWN:
+            for name, _label, cx, cy, r in self.buttons:
+                if math.hypot(x - cx, y - cy) <= r * 1.2:
+                    self.held[fid] = name
+                    return [name]
+            _rw, rh, _ox, oy = fit_rect(WIN_W, WIN_H, ww, wh)
+            hud_bottom = oy + HUD_H * rh / WIN_H
+            if self.stick_id is None and x < ww * 0.5 and y > hud_bottom:
+                self.stick_id = fid
+                self.base = [x, y]
+                self.knob = (x, y)
+                self.vec = (0.0, 0.0); self.sprint = False
+        elif e.type == pygame.FINGERMOTION and fid == self.stick_id and self.base is not None:
+            R = u * 1.25
+            dx, dy = x - self.base[0], y - self.base[1]
+            d = math.hypot(dx, dy)
+            if d > R:  # drag the ring along so the knob never leaves it
+                k = (d - R) / d
+                self.base[0] += dx * k; self.base[1] += dy * k
+                dx, dy, d = x - self.base[0], y - self.base[1], R
+            self.knob = (x, y)
+            m = d / R
+            self.vec = (dx / R, dy / R) if m >= self.STICK_DEADZONE else (0.0, 0.0)
+            self.sprint = m >= self.SPRINT_AT
+        elif e.type == pygame.FINGERUP:
+            self.held.pop(fid, None)
+            if fid == self.stick_id:
+                self.stick_id = None
+                self.base = self.knob = None
+                self.vec = (0.0, 0.0); self.sprint = False
+        return []
+
+    def draw(self, surf):
+        ww, wh, u = self._unit()
+        px = int(u * 0.42)
+        if self.font is None or self.font_px != px:
+            self.font = pygame.font.Font(None, px)
+            self.font_px = px
+        R = int(u * 1.25)
+        if self.base is not None:
+            bx, by = int(self.base[0]), int(self.base[1])
+            surf.blit(_circle(R, (255, 255, 255, 40)), (bx - R - 1, by - R - 1))
+            surf.blit(_circle(R, (255, 255, 255, 110), 3), (bx - R - 1, by - R - 1))
+            kr = int(u * 0.55)
+            kx, ky = int(self.knob[0]), int(self.knob[1])
+            col = (255, 210, 40, 170) if self.sprint else (255, 255, 255, 150)
+            surf.blit(_circle(kr, col), (kx - kr - 1, ky - kr - 1))
+        else:  # resting hint where a left thumb usually is
+            bx, by = int(u * 2.0), int(wh - u * 2.0)
+            surf.blit(_circle(R, (255, 255, 255, 60), 2), (bx - R - 1, by - R - 1))
+            t = text(self.font, "MOVE", (200, 200, 220))
+            surf.blit(t, (bx - t.get_width() // 2, by - t.get_height() // 2))
+        for name, label, cx, cy, r in self.buttons:
+            down = name in self.held.values()
+            fill = (255, 210, 40, 120) if down else ((200, 70, 70, 95) if name == "attack" else (70, 120, 200, 95))
+            surf.blit(_circle(r, fill), (cx - r - 1, cy - r - 1))
+            surf.blit(_circle(r, (255, 255, 255, 170), 3), (cx - r - 1, cy - r - 1))
+            t = text(self.font, label, C_WHITE)
+            surf.blit(t, (cx - t.get_width() // 2, cy - t.get_height() // 2))
+
+TOUCH = TouchControls()
+
+# ── Event glue ────────────────────────────────────────────────────────────────
+_textinput_seen = False
+
+def get_events():
+    """pygame.event.get() plus platform glue: the Android Back button acts as ESC,
+    a touch switches on the on-screen controls, and the display surface is picked
+    up again when the app returns to the foreground."""
+    global _textinput_seen, window
+    out = []
+    for e in pygame.event.get():
+        if e.type in (pygame.KEYDOWN, pygame.KEYUP) and e.key == pygame.K_AC_BACK:
+            if e.type == pygame.KEYUP:
+                continue
+            e = pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0, unicode="", scancode=0)
+        elif e.type == pygame.FINGERDOWN:
+            TOUCH.enabled = True
+        elif e.type == pygame.TEXTINPUT:
+            _textinput_seen = True
+        elif e.type == pygame.APP_DIDENTERFOREGROUND and IS_ANDROID:
+            window = pygame.display.get_surface() or window
+        out.append(e)
+    return out
+
+def typed_text(event):
+    """Printable text typed in this event (TEXTINPUT, which the Android keyboard
+    sends, or a plain KEYDOWN where the platform sends no TEXTINPUT)."""
+    if event.type == pygame.TEXTINPUT:
+        return "".join(ch for ch in event.text if ch.isprintable())
+    if event.type == pygame.KEYDOWN and not _textinput_seen and not (event.mod & (pygame.KMOD_CTRL | pygame.KMOD_ALT)):
+        if event.unicode and event.unicode.isprintable():
+            return event.unicode
+    return ""
+
+def show_keyboard(rect=None):
+    """Bring up the on-screen keyboard (phones); harmless on a PC."""
+    try:
+        if rect is not None:
+            pygame.key.set_text_input_rect(game_rect_to_window(rect))
+        pygame.key.start_text_input()
+    except Exception:
+        pass
+
+def hide_keyboard():
+    if IS_ANDROID:
+        try:
+            pygame.key.stop_text_input()
+        except Exception:
+            pass
+
+def ui_button(rect, label, primary=False, enabled=True, font=None):
+    """Draw a tappable button (game coordinates) and return its rect."""
+    rect = pygame.Rect(rect)
+    if not enabled:
+        fill, edge, col = (22, 20, 30), (60, 56, 70), (110, 105, 125)
+    elif primary:
+        fill, edge, col = (58, 50, 96), C_YELLOW, C_WHITE
+    else:
+        fill, edge, col = (28, 26, 46), (110, 104, 140), C_WHITE
+    pygame.draw.rect(screen, fill, rect, border_radius=12)
+    pygame.draw.rect(screen, edge, rect, 2, border_radius=12)
+    t = text(font or FNT_HUD, label, col)
+    screen.blit(t, (rect.centerx - t.get_width() // 2, rect.centery - t.get_height() // 2))
+    return rect
+
+def clicked(event, rect):
+    """True if this event is a left click / tap inside ``rect`` (game coordinates)."""
+    if rect is None or event.type != pygame.MOUSEBUTTONDOWN or event.button != 1:
+        return False
+    pos = window_to_game_pos(event.pos)
+    return pos is not None and rect.collidepoint(pos)
+
+def button_row(labels, y, h=None, w=None, gap=18):
+    """Rects for a centred row of buttons."""
+    h = h or (64 if BIG_UI else 52)
+    w = w or (230 if BIG_UI else 200)
+    total = len(labels) * w + (len(labels) - 1) * gap
+    x0 = WIN_W // 2 - total // 2
+    return [pygame.Rect(x0 + i * (w + gap), y, w, h) for i in range(len(labels))]
 
 # ── Fog of war: one pre-rendered "light hole" per viewer, combined with MIN blend ─
 FOG_RADIUS = int(3.6 * TILE)
@@ -657,11 +902,13 @@ def play_capture_cutscene(player_name, player_char, member):
 
     for frame in range(DURATION):
         clock.tick(FPS)
-        for event in pygame.event.get():
+        for event in get_events():
             if event.type==pygame.QUIT: quit_game()
             if event.type==pygame.VIDEORESIZE: set_window_size(event.w, event.h)
             if event.type==pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_SPACE, pygame.K_RETURN):
                 return  # skip cutscene
+            if event.type in (pygame.MOUSEBUTTONDOWN, pygame.FINGERDOWN):
+                return  # tap to skip
 
         screen.fill((5,4,8))
 
@@ -766,7 +1013,7 @@ def play_capture_cutscene(player_name, player_char, member):
             msg=FNT_POP.render(f"{member['name']} has been trapped!",True,C_YELLOW)
             msg.set_alpha(a2)
             screen.blit(msg,(WIN_W//2-msg.get_width()//2, cy+110))
-            sub=FNT_SMALL.render("(Press any key to continue)",True,(140,140,160))
+            sub=FNT_SMALL.render("(Tap or press any key to continue)",True,(140,140,160))
             sub.set_alpha(a2)
             screen.blit(sub,(WIN_W//2-sub.get_width()//2, cy+140))
             if pf>=0.9:
@@ -775,17 +1022,18 @@ def play_capture_cutscene(player_name, player_char, member):
                 waiting=True
                 while waiting:
                     clock.tick(FPS)
-                    for ev in pygame.event.get():
+                    for ev in get_events():
                         if ev.type==pygame.QUIT: quit_game()
                         if ev.type==pygame.VIDEORESIZE: set_window_size(ev.w, ev.h)
-                        if ev.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN):
+                        if ev.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN, pygame.FINGERDOWN):
                             waiting=False
                     present()
                 return
 
         # title bar during cutscene
         pygame.draw.rect(screen,C_HUD_BG,(0,0,WIN_W,36))
-        lbl=FNT_MED.render(f"CAUGHT!  {member['name']}  —  skip: SPACE / ESC",True,(140,140,160))
+        skip = "tap to skip" if TOUCH.enabled else "skip: SPACE / ESC"
+        lbl=FNT_MED.render(f"CAUGHT!  {member['name']}  —  {skip}",True,(140,140,160))
         screen.blit(lbl,(10,10))
         present()
 
@@ -794,9 +1042,11 @@ def play_capture_cutscene(player_name, player_char, member):
 # ═════════════════════════════════════════════════════════════════════════════
 def _basic_events(online=None):
     """Handle quit/resize for a menu frame; yields the remaining events."""
-    for event in pygame.event.get():
+    for event in get_events():
         if event.type == pygame.QUIT:
             quit_game(online)
+        if event.type == pygame.APP_WILLENTERBACKGROUND:
+            write_save_data(SAVE_DATA)
         if event.type == pygame.VIDEORESIZE:
             set_window_size(event.w, event.h)
             continue
@@ -804,44 +1054,69 @@ def _basic_events(online=None):
 
 def name_entry_screen(initial="", allow_back=False):
     """Returns the chosen name, or None if the player backed out."""
-    global DEV_SKIP_HUNT
     player_name = str(initial or "")[:20]; cursor_tick = 0; error_msg = ""
+    # On a phone the keyboard covers the bottom half, so everything sits up top.
+    top = 40 if BIG_UI else WIN_H // 2 - 180
+    bw, bh = (460, 64) if BIG_UI else (380, 52)
+    box = pygame.Rect(WIN_W // 2 - bw // 2, top + 120, bw, bh)
+    labels = ["BACK", "OK"] if allow_back else ["OK"]
+    btns = dict(zip(labels, button_row(labels, box.bottom + 52)))
+    show_keyboard(box)
+
+    def submit():
+        global DEV_SKIP_HUNT
+        raw = player_name.strip()
+        if raw.upper().endswith(DEV_SKIP_HUNT_SUFFIX):
+            DEV_SKIP_HUNT = True
+            raw = raw[: -len(DEV_SKIP_HUNT_SUFFIX)].rstrip() or "Tester"
+        if len(raw) < 2:
+            return None, "Name must be at least 2 characters!"
+        return raw, ""
+
     while True:
         clock.tick(FPS); cursor_tick += 1
+        result = None
         for event in _basic_events():
             if event.type == pygame.KEYDOWN:
                 if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                    raw = player_name.strip()
-                    if raw.upper().endswith(DEV_SKIP_HUNT_SUFFIX):
-                        DEV_SKIP_HUNT = True
-                        raw = raw[: -len(DEV_SKIP_HUNT_SUFFIX)].rstrip() or "Tester"
-                    if len(raw) < 2:
-                        error_msg = "Name must be at least 2 characters!"
-                    else:
-                        return raw
+                    result, error_msg = submit()
                 elif event.key == pygame.K_BACKSPACE:
                     player_name = player_name[:-1]; error_msg = ""
                 elif event.key == pygame.K_ESCAPE:
                     if allow_back:
+                        hide_keyboard()
                         return None
                     quit_game()
                 elif event.key == pygame.K_v and (event.mod & pygame.KMOD_CTRL):
                     player_name = (player_name + clipboard_paste().strip())[:20]
-                elif event.unicode and event.unicode.isprintable() and len(player_name) < 20:
-                    player_name += event.unicode; error_msg = ""
+            typed = typed_text(event)
+            if typed:
+                player_name = (player_name + typed)[:20]; error_msg = ""
+            if clicked(event, box):
+                show_keyboard(box)
+            elif clicked(event, btns.get("OK")):
+                result, error_msg = submit()
+            elif clicked(event, btns.get("BACK")):
+                hide_keyboard()
+                return None
+        if result:
+            hide_keyboard()
+            return result
 
         screen.blit(MENU_BG, (0, 0))
-        blit_center(text(FNT_BIG, "Trap LEGO FAN 1's Family", C_YELLOW), WIN_H // 2 - 180)
-        blit_center(text(FNT_HUD, "Enter your name:", (180, 180, 210)), WIN_H // 2 - 110)
-        bw, bh = 380, 52; bx = WIN_W // 2 - bw // 2; by = WIN_H // 2 - 60
-        pygame.draw.rect(screen, (22, 20, 40), (bx, by, bw, bh), border_radius=10)
-        pygame.draw.rect(screen, C_YELLOW, (bx, by, bw, bh), 2, border_radius=10)
+        blit_center(text(FNT_BIG, "Trap LEGO FAN 1's Family", C_YELLOW), top)
+        blit_center(text(FNT_HUD, "Enter your name:", (180, 180, 210)), top + 70)
+        pygame.draw.rect(screen, (22, 20, 40), box, border_radius=10)
+        pygame.draw.rect(screen, C_YELLOW, box, 2, border_radius=10)
         cur = "|" if (cursor_tick // 30) % 2 == 0 else ""
-        screen.blit(FNT_INPUT.render(player_name + cur, True, C_WHITE), (bx + 14, by + 12))
-        hint = "ENTER continue   ESC back" if allow_back else "Press ENTER to continue"
-        blit_center(text(FNT_SMALL, hint, (120, 120, 150)), by + bh + 14)
+        name_s = FNT_INPUT.render(player_name + cur, True, C_WHITE)
+        screen.blit(name_s, (box.x + 14, box.centery - name_s.get_height() // 2))
+        hint = "Tap the box to type" if TOUCH.enabled else ("ENTER continue   ESC back" if allow_back else "Press ENTER to continue")
+        blit_center(text(FNT_SMALL, hint, (120, 120, 150)), box.bottom + 10)
         if error_msg:
-            blit_center(text(FNT_SMALL, error_msg, (255, 80, 80)), by + bh + 36)
+            blit_center(text(FNT_SMALL, error_msg, (255, 80, 80)), box.bottom + 30)
+        for label, rect in btns.items():
+            ui_button(rect, label, primary=(label == "OK"))
         present()
 
 def char_select_screen(player_name, initial_label=None, allow_back=False):
@@ -854,10 +1129,16 @@ def char_select_screen(player_name, initial_label=None, allow_back=False):
     total_w = cols_n * CARD_W + (cols_n - 1) * pad_x
     start_x = WIN_W // 2 - total_w // 2
     start_y = WIN_H // 2 - rows_n * CARD_H // 2 - 20
+    labels = ["BACK", "CONFIRM"] if allow_back else ["CONFIRM"]
+    btns = dict(zip(labels, button_row(labels, start_y + rows_n * (CARD_H + 20) + 16)))
 
     while True:
         clock.tick(FPS); tick += 1
         for event in _basic_events():
+            if clicked(event, btns.get("CONFIRM")):
+                return PLAYER_CHARS[selected]
+            if clicked(event, btns.get("BACK")):
+                return None
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
                     if allow_back:
@@ -887,7 +1168,8 @@ def char_select_screen(player_name, initial_label=None, allow_back=False):
 
         screen.blit(MENU_BG, (0, 0))
         blit_center(text(FNT_BIG, f"Choose your character, {player_name}", C_YELLOW), start_y - 80)
-        blit_center(text(FNT_SMALL, "Arrow keys / click to select  |  ENTER to confirm", (130, 130, 160)), start_y - 44)
+        hint = "Tap a character, then CONFIRM" if TOUCH.enabled else "Arrow keys / click to select  |  ENTER to confirm"
+        blit_center(text(FNT_SMALL, hint, (130, 130, 160)), start_y - 44)
         for i, ch in enumerate(PLAYER_CHARS):
             ci = i % cols_n; ri = i // cols_n
             cx2 = start_x + ci * (CARD_W + pad_x); cy2 = start_y + ri * (CARD_H + 20)
@@ -900,6 +1182,8 @@ def char_select_screen(player_name, initial_label=None, allow_back=False):
                         leg_swing=swing, arm_swing=swing, is_female=(ch["gender"] == "f"))
             lbl = text(FNT_MED, ch["label"], C_YELLOW if is_sel else C_WHITE)
             screen.blit(lbl, (cx2 + CARD_W // 2 - lbl.get_width() // 2, cy2 + CARD_H - 28))
+        for label, rect in btns.items():
+            ui_button(rect, label, primary=(label == "CONFIRM"))
         present()
 
 def _menu_rows(rows, y0, selected, gap=78):
@@ -967,10 +1251,11 @@ def main_menu(player_name, player_char, message=""):
         rects = _menu_rows(rows, 330, selected)
         if message:
             blit_center(text(FNT_SMALL, message, (255, 140, 120)), WIN_H - 90)
-        blit_center(text(FNT_SMALL, f"v{APP_VERSION}   Arrows/mouse + ENTER, or press the key in brackets", (100, 100, 130)), WIN_H - 40)
+        hint = "Tap an option" if TOUCH.enabled else "Arrows/mouse + ENTER, or press the key in brackets"
+        blit_center(text(FNT_SMALL, f"v{APP_VERSION}   {hint}", (100, 100, 130)), WIN_H - 40)
         present()
 
-def _waiting_screen(title, big, lines, status, error=""):
+def _waiting_screen(title, big, lines, status, error="", buttons=None):
     screen.blit(MENU_BG, (0, 0))
     blit_center(text(FNT_BIG, title, C_YELLOW), 150)
     if big:
@@ -983,16 +1268,26 @@ def _waiting_screen(title, big, lines, status, error=""):
     dots = "." * (int(time.time() * 2) % 4)
     blit_center(text(FNT_HUD, (status or "") + ("" if error else dots), C_RED if error else C_WHITE), y)
     for i, (line, col) in enumerate(lines):
-        blit_center(text(FNT_SMALL, line, col), y + 50 + i * 26)
+        blit_center(text(FNT_SMALL, line, col), y + 50 + i * (32 if BIG_UI else 26))
+    for label, rect, primary in buttons or ():
+        ui_button(rect, label, primary=primary)
     present()
 
 def host_screen(player_name, player_char):
     """Create a room. Returns (session, None) to play or (None, message) to go back."""
     sess = P2PSession(player_name, player_char, host=True)
     copied = clipboard_copy(sess.room)
+    b_cancel, b_copy, b_start = button_row(["CANCEL", "COPY CODE", "START NOW"], 560)
     while True:
         clock.tick(FPS)
         for event in _basic_events(sess):
+            if clicked(event, b_cancel):
+                sess.close()
+                return None, ""
+            if clicked(event, b_start) and not sess.error:
+                return sess, None
+            if clicked(event, b_copy):
+                copied = clipboard_copy(sess.room)
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
                     sess.close()
@@ -1009,20 +1304,37 @@ def host_screen(player_name, player_char):
             return sess, None
         lines = [
             ("Send this code to your friend. They choose JOIN ONLINE GAME and type it in.", (190, 190, 215)),
-            ("Copied to your clipboard." if copied else "Press CTRL+C to copy it.", (130, 200, 150) if copied else (150, 150, 175)),
-            ("ENTER = start now (your friend can still join while you play)     ESC = cancel", (150, 150, 175)),
+            ("Copied to your clipboard." if copied else "Tap COPY CODE (or CTRL+C) to copy it.", (130, 200, 150) if copied else (150, 150, 175)),
+            ("START NOW: play right away, your friend can still join while you play.", (150, 150, 175)),
         ]
-        _waiting_screen("YOUR ROOM CODE", sess.room, lines, sess.status)
+        _waiting_screen("YOUR ROOM CODE", sess.room, lines, sess.status,
+                        buttons=[("CANCEL", b_cancel, False), ("COPY CODE", b_copy, False), ("START NOW", b_start, True)])
 
 def join_screen(player_name, player_char):
     """Ask for a room code and connect. Returns (session, None) or (None, message)."""
     code = ""; tick = 0; error = ""
+    top = 40 if BIG_UI else 150   # keep clear of the phone keyboard
+    slot_w, gap = (76, 14) if BIG_UI else (64, 12)
+    x0 = WIN_W // 2 - (ROOM_CODE_LEN * slot_w + (ROOM_CODE_LEN - 1) * gap) // 2
+    slots = pygame.Rect(x0, top + 110, ROOM_CODE_LEN * slot_w + (ROOM_CODE_LEN - 1) * gap, 84)
+    b_back, b_paste, b_join = button_row(["BACK", "PASTE", "JOIN"], slots.bottom + 70)
+    show_keyboard(slots)
     while True:
         clock.tick(FPS); tick += 1
         submit = False
         for event in _basic_events():
+            if clicked(event, b_back):
+                hide_keyboard()
+                return None, ""
+            if clicked(event, b_join):
+                submit = True
+            if clicked(event, b_paste):
+                code = normalize_room_code(clipboard_paste()); error = ""
+            if clicked(event, slots):
+                show_keyboard(slots)
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
+                    hide_keyboard()
                     return None, ""
                 if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
                     submit = True
@@ -1030,36 +1342,39 @@ def join_screen(player_name, player_char):
                     code = code[:-1]; error = ""
                 elif event.key == pygame.K_v and (event.mod & pygame.KMOD_CTRL):
                     code = normalize_room_code(code + clipboard_paste()); error = ""
-                elif event.unicode:
-                    code = normalize_room_code(code + event.unicode); error = ""
+            typed = typed_text(event)
+            if typed:
+                code = normalize_room_code(code + typed); error = ""
         if submit:
             if len(code) != ROOM_CODE_LEN:
                 error = f"Room codes have {ROOM_CODE_LEN} characters."
             else:
+                hide_keyboard()
                 break
         screen.blit(MENU_BG, (0, 0))
-        blit_center(text(FNT_BIG, "JOIN ONLINE GAME", C_YELLOW), 150)
-        blit_center(text(FNT_HUD, "Type the room code your friend sent you:", C_WHITE), 215)
-        slot_w, gap = 64, 12
-        x0 = WIN_W // 2 - (ROOM_CODE_LEN * slot_w + (ROOM_CODE_LEN - 1) * gap) // 2
+        blit_center(text(FNT_BIG, "JOIN ONLINE GAME", C_YELLOW), top)
+        blit_center(text(FNT_HUD, "Type the room code your friend sent you:", C_WHITE), top + 62)
         for i in range(ROOM_CODE_LEN):
-            r = pygame.Rect(x0 + i * (slot_w + gap), 260, slot_w, 84)
+            r = pygame.Rect(x0 + i * (slot_w + gap), slots.y, slot_w, 84)
             active = i == len(code) and (tick // 30) % 2 == 0
             pygame.draw.rect(screen, (22, 20, 40), r, border_radius=10)
             pygame.draw.rect(screen, C_YELLOW if (i < len(code) or active) else (70, 64, 96), r, 2, border_radius=10)
             if i < len(code):
                 ch = FNT_HUGE.render(code[i], True, C_WHITE)
                 screen.blit(ch, (r.centerx - ch.get_width() // 2, r.centery - ch.get_height() // 2))
-        blit_center(text(FNT_SMALL, "CTRL+V paste    ENTER join    ESC back", (150, 150, 175)), 370)
+        hint = "Tap the boxes to type" if TOUCH.enabled else "CTRL+V paste    ENTER join    ESC back"
+        blit_center(text(FNT_SMALL, hint, (150, 150, 175)), slots.bottom + 12)
         if error:
-            blit_center(text(FNT_SMALL, error, C_RED), 400)
+            blit_center(text(FNT_SMALL, error, C_RED), slots.bottom + 36)
+        ui_button(b_back, "BACK"); ui_button(b_paste, "PASTE"); ui_button(b_join, "JOIN", primary=True)
         present()
 
     sess = P2PSession(player_name, player_char, host=False, room=code)
+    (b_cancel,) = button_row(["CANCEL"], 560)
     while True:
         clock.tick(FPS)
         for event in _basic_events(sess):
-            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+            if (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE) or clicked(event, b_cancel):
                 sess.close()
                 return None, ""
         if sess.error:
@@ -1068,7 +1383,7 @@ def join_screen(player_name, player_char):
             return None, msg
         if sess.connected:
             return sess, None
-        _waiting_screen("JOINING ROOM", code, [("ESC = cancel", (150, 150, 175))], sess.status)
+        _waiting_screen("JOINING ROOM", code, [], sess.status, buttons=[("CANCEL", b_cancel, False)])
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  MAIN GAME
@@ -1122,7 +1437,24 @@ def run_game(player_name, player_char, online=None):
     g.hp = PLAYER_HP_MAX; g.down = False
     g.hurt_cd = 0.0; g.atk_cd = 0.0
     g.moving = False
+    g.sprint_lock = False                 # touch: rest after running out of stamina
     g.is_female = (player_char["gender"] == "f")
+    TOUCH.reset()
+
+    def key_hint(keyboard, touch):
+        return touch if TOUCH.enabled else keyboard
+
+    def use_label():
+        """Label of the context action for the touch USE button, if any."""
+        if g.lose or g.down or g.in_shop or not g.synced:
+            return None
+        if g.stage == "escape" and dist(g.px, g.py, *exit_cell) < 1.2:
+            return "OPEN"
+        if g.stage == "postboss" and dist(g.px, g.py, *shop_cell) < 1.2:
+            return "SHOP"
+        if g.stage == "postboss" and dist(g.px, g.py, *next_house_cell) < 1.3:
+            return "NEXT"
+        return None
 
     def recompute_stats():
         g.speed_level = int(g.upgrades.get("speed", 0))
@@ -1540,7 +1872,7 @@ def run_game(player_name, player_char, online=None):
     def leave_shop():
         g.in_shop = False
         g.visited_shop = True
-        say("Walk to the next house and press E.", 2.0)
+        say(key_hint("Walk to the next house and press E.", "Walk to the next house and tap NEXT."), 2.0)
         save_current_run("leave_shop", quiet=True)
 
     # ── drawing ──────────────────────────────────────────────────────────────
@@ -1663,26 +1995,27 @@ def run_game(player_name, player_char, online=None):
             return
         title, subtitle = {
             "family": ("TRAP THE FAMILY", "Find everyone in the house"),
-            "escape": ("ESCAPE THE HOUSE", "Press E at the front door"),
+            "escape": ("ESCAPE THE HOUSE", key_hint("Press E at the front door", "Tap OPEN at the front door")),
             "outside": ("YOU'RE OUTSIDE", "Keep running"),
-            "boss": ("LF1 IS COMING", "Press SPACE to strike when close"),
-            "postboss": ("SHOP, THEN NEXT HOUSE", "Follow the arrows" if not g.visited_shop else "Go to NEXT HOUSE and press E"),
+            "boss": ("LF1 IS COMING", key_hint("Press SPACE to strike when close", "Tap HIT to strike when close")),
+            "postboss": ("SHOP, THEN NEXT HOUSE", "Follow the arrows" if not g.visited_shop
+                         else key_hint("Go to NEXT HOUSE and press E", "Go to NEXT HOUSE and tap NEXT")),
         }.get(g.stage, ("", ""))
         if not title:
             return
         pulse = 170 + int(50 * (0.5 + 0.5 * math.sin(g.tick * 0.12)))
-        box_w, box_h = min(WIN_W - 120, 720), 54
+        box_w, box_h = min(WIN_W - 120, 720), (68 if BIG_UI else 54)
         box = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
         box.fill((12, 10, 18, 170))
         pygame.draw.rect(box, (255, 220, 120, pulse), (0, 0, box_w, box_h), 2, border_radius=12)
         t = text(FNT_TITLE, title, (255, 230, 140)); s = text(FNT_SMALL, subtitle, (210, 210, 230))
-        box.blit(t, (box_w // 2 - t.get_width() // 2, 6)); box.blit(s, (box_w // 2 - s.get_width() // 2, 30))
+        box.blit(t, (box_w // 2 - t.get_width() // 2, 6)); box.blit(s, (box_w // 2 - s.get_width() // 2, 38 if BIG_UI else 30))
         screen.blit(box, (WIN_W // 2 - box_w // 2, HUD_H + 6))
         if g.stage_msg_timer > 0 and g.stage_msg:
             msg = text(FNT_MED, g.stage_msg, (255, 230, 160))
             bg = pygame.Surface((msg.get_width() + 24, msg.get_height() + 10), pygame.SRCALPHA)
             bg.fill((10, 8, 16, 190))
-            y = HUD_H + 66
+            y = HUD_H + box_h + 12
             screen.blit(bg, (WIN_W // 2 - bg.get_width() // 2, y))
             screen.blit(msg, (WIN_W // 2 - msg.get_width() // 2, y + 5))
 
@@ -1696,9 +2029,13 @@ def run_game(player_name, player_char, online=None):
     def draw_hud():
         pygame.draw.rect(screen, C_HUD_BG, (0, 0, WIN_W, HUD_H))
         pygame.draw.line(screen, C_WALL_T, (0, HUD_H), (WIN_W, HUD_H), 2)
-        screen.blit(text(FNT_TITLE, f"House {g.house}", C_YELLOW), (10, 6))
+        title = text(FNT_TITLE, f"House {g.house}", C_YELLOW)
+        screen.blit(title, (10, 4 if BIG_UI else 6))
         who = f"Trapper: {player_name}" + (f"  +  {partner_name()}" if g.remote else "")
-        screen.blit(text(FNT_SMALL, who, (160, 200, 255)), (10, 30))
+        if BIG_UI:  # bigger text: names go next to the house number
+            screen.blit(text(FNT_SMALL, who, (160, 200, 255)), (24 + title.get_width(), 10))
+        else:
+            screen.blit(text(FNT_SMALL, who, (160, 200, 255)), (10, 30))
         # HP
         hx, hy, hw, hh = 12, 48, 120, 8
         pygame.draw.rect(screen, C_BAR_BG, (hx, hy, hw, hh), border_radius=4)
@@ -1708,15 +2045,15 @@ def run_game(player_name, player_char, online=None):
         pygame.draw.rect(screen, C_WHITE, (hx, hy, hw, hh), 1, border_radius=4)
         screen.blit(text(FNT_SMALL, "DOWN" if g.down else f"HP {g.hp}/{PLAYER_HP_MAX}", (255, 185, 185)), (hx + hw + 6, hy - 5))
         # progress
-        bx, by, bw, bh = WIN_W // 2 - 140, 6, 280, 18
+        bx, by, bw, bh = WIN_W // 2 - 140, 6, 280, (26 if BIG_UI else 18)
         pygame.draw.rect(screen, C_BAR_BG, (bx, by, bw, bh), border_radius=9)
         fw = int(bw * g.progress / 100)
         if fw > 0: pygame.draw.rect(screen, C_BAR_DONE if g.progress >= 100 else C_BAR_FG, (bx, by, fw, bh), border_radius=9)
         pygame.draw.rect(screen, C_WHITE, (bx, by, bw, bh), 1, border_radius=9)
         pt = text(FNT_HUD, f"Progress: {g.progress}%", C_WHITE)
-        screen.blit(pt, (bx + bw // 2 - pt.get_width() // 2, by + 1))
+        screen.blit(pt, (bx + bw // 2 - pt.get_width() // 2, by + bh // 2 - pt.get_height() // 2))
         # stamina
-        sx2, sy2, sw, sh2 = WIN_W // 2 - 140, 30, 280, 10
+        sx2, sy2, sw, sh2 = WIN_W // 2 - 140, (37 if BIG_UI else 30), 280, 10
         pygame.draw.rect(screen, C_BAR_BG, (sx2, sy2, sw, sh2), border_radius=5)
         sf = int(sw * g.stamina / max(1, g.stamina_cap))
         if sf > 0:
@@ -1729,19 +2066,33 @@ def run_game(player_name, player_char, online=None):
             pygame.draw.rect(screen, C_BAR_BG, (bx2, by2, bw2, bh2), border_radius=4)
             pygame.draw.rect(screen, (255, 110, 110), (bx2, by2, int(bw2 * g.lf1_hp / max(1, g.lf1_max)), bh2), border_radius=4)
             pygame.draw.rect(screen, C_WHITE, (bx2, by2, bw2, bh2), 1, border_radius=4)
-            screen.blit(text(FNT_SMALL, f"LF1 {g.lf1_hp}/{g.lf1_max}", (255, 150, 150)), (bx2 + bw2 + 8, by2 - 4))
+            lt = text(FNT_SMALL, f"LF1 {g.lf1_hp}/{g.lf1_max}", (255, 150, 150))
+            # (big text: label on the left so it clears the SPRINT label)
+            screen.blit(lt, (bx2 - lt.get_width() - 8 if BIG_UI else bx2 + bw2 + 8, by2 + bh2 // 2 - lt.get_height() // 2))
         # right side
+        right = WIN_W - 12
+        if TOUCH.enabled:  # one big button; save / give up / quit live in its menu
+            menu = pygame.Rect(WIN_W - 150, 7, 140, HUD_H - 14)
+            g.rects["menu"] = menu
+            pygame.draw.rect(screen, (54, 60, 92), menu, border_radius=10)
+            pygame.draw.rect(screen, (150, 160, 200), menu, 2, border_radius=10)
+            t = text(FNT_HUD, "II  MENU", C_WHITE)
+            screen.blit(t, (menu.centerx - t.get_width() // 2, menu.centery - t.get_height() // 2))
+            right = menu.x - 14
         ct = text(FNT_HUD, f"Caught: {g.caught}/{TOTAL_MEMBERS}", C_WHITE)
-        screen.blit(ct, (WIN_W - ct.get_width() - 12, 6))
+        screen.blit(ct, (right - ct.get_width(), 6))
         money = text(FNT_SMALL, f"Coins: {g.currency}", (240, 210, 120))
-        screen.blit(money, (WIN_W - money.get_width() - 12, 28))
-        hud_button("save", pygame.Rect(WIN_W - 290, 44, 60, 17), "SAVE", (60, 88, 64), (110, 150, 118))
-        hud_button("defeat", pygame.Rect(WIN_W - 224, 44, 64, 17), "GIVE UP", (88, 52, 52), (150, 80, 80))
-        hud_button("menu", pygame.Rect(WIN_W - 154, 44, 60, 17), "MENU", (54, 60, 82), (120, 130, 165))
-        hud_button("quit", pygame.Rect(WIN_W - 88, 44, 60, 17), "QUIT", (54, 60, 82), (120, 130, 165))
+        screen.blit(money, (right - money.get_width(), 34 if BIG_UI else 28))
+        if not TOUCH.enabled:
+            hud_button("save", pygame.Rect(WIN_W - 290, 44, 60, 17), "SAVE", (60, 88, 64), (110, 150, 118))
+            hud_button("defeat", pygame.Rect(WIN_W - 224, 44, 64, 17), "GIVE UP", (88, 52, 52), (150, 80, 80))
+            hud_button("menu", pygame.Rect(WIN_W - 154, 44, 60, 17), "MENU", (54, 60, 82), (120, 130, 165))
+            hud_button("quit", pygame.Rect(WIN_W - 88, 44, 60, 17), "QUIT", (54, 60, 82), (120, 130, 165))
         if g.save_msg_timer > 0 and g.save_msg and not g.in_shop:
             st = text(FNT_SMALL, g.save_msg, (170, 220, 170))
             screen.blit(st, (WIN_W - st.get_width() - 12, HUD_H + 8))
+        if TOUCH.enabled:
+            return  # the on-screen controls explain themselves
         # controls line along the bottom
         tips = {
             "family": "WASD/Arrows move   SHIFT sprint   ESC pause",
@@ -1786,16 +2137,17 @@ def run_game(player_name, player_char, online=None):
         screen.blit(ov, (0, 0))
         b = int(math.sin(g.tick * 0.08) * 8)
         pending_value = sum(int(m.get("sell_value", PER_CATCH)) for m in g.members if m["caught"] and not m.get("sold"))
-        blit_center(text(FNT_BIG, "BUY / SELL", C_YELLOW), WIN_H // 2 - 170 + b)
-        blit_center(text(FNT_HUD, "Sell the trapped family, then buy upgrades.", C_BAR_FG), WIN_H // 2 - 128 + b)
-        blit_center(text(FNT_HUD, f"Coins: {g.currency}", (240, 210, 120)), WIN_H // 2 - 96 + b)
-        box_w, box_h, gap = 400, 38, 8
+        top = WIN_H // 2 - (230 if BIG_UI else 170)
+        blit_center(text(FNT_BIG, "BUY / SELL", C_YELLOW), top + b)
+        blit_center(text(FNT_HUD, "Sell the trapped family, then buy upgrades.", C_BAR_FG), top + 48 + b)
+        blit_center(text(FNT_HUD, f"Coins: {g.currency}", (240, 210, 120)), top + 80 + b)
+        box_w, box_h, gap = (480, 52, 10) if BIG_UI else (400, 38, 8)
         base_x = WIN_W // 2 - box_w // 2
         rect = pygame.Rect(base_x, WIN_H // 2 - 60, box_w, box_h)
         g.rects["sell"] = rect
         pygame.draw.rect(screen, (78, 62, 42) if pending_value else (58, 52, 46), rect, border_radius=8)
         pygame.draw.rect(screen, (220, 180, 100) if pending_value else (140, 130, 120), rect, 1, border_radius=8)
-        t = text(FNT_SMALL, f"[S] Sell trapped family  +{pending_value} coins", C_WHITE)
+        t = text(FNT_SMALL, f"{'' if TOUCH.enabled else '[S] '}Sell trapped family  +{pending_value} coins", C_WHITE)
         screen.blit(t, (rect.centerx - t.get_width() // 2, rect.centery - t.get_height() // 2))
         rows = [("speed", "Speed", "Faster walking/sprinting"), ("stamina", "Stamina", "Bigger stamina bar"),
                 ("attack", "Attack", "More damage vs LF1"), ("hint", "Hint", "Earlier hint arrows")]
@@ -1808,12 +2160,13 @@ def run_game(player_name, player_char, online=None):
             pygame.draw.rect(screen, (48, 62, 78) if ok else (58, 46, 46), rect, border_radius=8)
             pygame.draw.rect(screen, (120, 170, 220) if ok else (170, 110, 110), rect, 1, border_radius=8)
             screen.blit(text(FNT_SMALL, f"[{idx+1}] {label} +1  -  {cost} coins", C_WHITE), (rect.x + 12, rect.y + 4))
-            screen.blit(text(FNT_SMALL, f"Lv {int(g.upgrades.get(key, 0))}  |  {desc}", (190, 200, 220)), (rect.x + 12, rect.y + 20))
-        rect = pygame.Rect(base_x, start_y + 4 * (box_h + gap) + 8, box_w, 40)
+            screen.blit(text(FNT_SMALL, f"Lv {int(g.upgrades.get(key, 0))}  |  {desc}", (190, 200, 220)),
+                        (rect.x + 12, rect.y + (27 if BIG_UI else 20)))
+        rect = pygame.Rect(base_x, start_y + 4 * (box_h + gap) + 8, box_w, 52 if BIG_UI else 40)
         g.rects["leave_shop"] = rect
         pygame.draw.rect(screen, (62, 84, 62), rect, border_radius=8)
         pygame.draw.rect(screen, (140, 190, 140), rect, 1, border_radius=8)
-        t = text(FNT_MED, "[E] Leave the shop", C_WHITE)
+        t = text(FNT_MED, "Leave the shop" if TOUCH.enabled else "[E] Leave the shop", C_WHITE)
         screen.blit(t, (rect.centerx - t.get_width() // 2, rect.centery - t.get_height() // 2))
         if g.save_msg_timer > 0 and g.save_msg:
             blit_center(text(FNT_SMALL, g.save_msg, (170, 220, 170)), rect.bottom + 14)
@@ -1828,23 +2181,37 @@ def run_game(player_name, player_char, online=None):
             y += gap
 
     def draw_lose():
-        restart = "R = new run" if g.is_host else "R = ask the host for a new run"
         draw_center_overlay([
             (FNT_BIG, "DEFEATED", (255, 120, 120), 60),
             (FNT_HUD, g.loss_msg or "The trap has failed.", C_WHITE, 34),
             (FNT_SMALL, f"Reached house {g.house}.  Your coins and upgrades are kept.", (190, 190, 210), 34),
-            (FNT_SMALL, f"{restart}     ESC = menu", (170, 170, 200), 30),
         ])
+        labels = ["NEW RUN (R)" if g.is_host else "ASK FOR NEW RUN (R)", "MAIN MENU (ESC)"]
+        b_new, b_menu = button_row(labels, WIN_H // 2 + 50, w=300 if BIG_UI else 270)
+        g.rects["l_restart"] = ui_button(b_new, labels[0], primary=True)
+        g.rects["l_menu"] = ui_button(b_menu, labels[1])
 
     def draw_pause():
-        draw_center_overlay([
-            (FNT_BIG, "PAUSED" if g.online is None else "MENU", C_YELLOW, 60),
-            (FNT_HUD, "ESC  resume", C_WHITE, 32),
-            (FNT_HUD, "M    save & back to main menu", C_WHITE, 32),
-            (FNT_HUD, "Q    save & quit", C_WHITE, 32),
-            (FNT_HUD, "C    cutscenes: " + ("off" if SAVE_DATA.get("skip_cutscenes") else "on"), C_WHITE, 40),
-            (FNT_SMALL, "The game keeps running while a friend is online." if g.online else "", (160, 160, 190), 20),
-        ], alpha=200)
+        ov = pygame.Surface((WIN_W, WIN_H), pygame.SRCALPHA); ov.fill((0, 0, 0, 200))
+        screen.blit(ov, (0, 0))
+        kb = not TOUCH.enabled
+        items = [
+            ("p_resume", "RESUME" + (" (ESC)" if kb else ""), True),
+            ("p_save", "SAVE NOW", False),
+            ("p_cut", "CUTSCENES: " + ("OFF" if SAVE_DATA.get("skip_cutscenes") else "ON") + (" (C)" if kb else ""), False),
+        ]
+        if not g.lose:
+            items.append(("p_defeat", "GIVE UP THIS RUN", False))
+        items += [("p_menu", "SAVE & MAIN MENU" + (" (M)" if kb else ""), False),
+                  ("p_quit", "SAVE & QUIT" + (" (Q)" if kb else ""), False)]
+        bh, gap = (62, 12) if BIG_UI else (50, 10)
+        y = WIN_H // 2 - (len(items) * (bh + gap)) // 2 + 30
+        blit_center(text(FNT_BIG, "PAUSED" if g.online is None else "MENU", C_YELLOW), y - 70)
+        for key, label, primary in items:
+            g.rects[key] = ui_button(pygame.Rect(WIN_W // 2 - 220, y, 440, bh), label, primary=primary)
+            y += bh + gap
+        if g.online is not None:
+            blit_center(text(FNT_SMALL, "The game keeps running while a friend is online.", (160, 160, 190)), y + 6)
 
     def draw_person_at(x, y, look, size, face, leg, arm, female, alpha=255):
         draw_person(screen, int(x * TILE + TILE // 2 + g.shake_x), int(y * TILE + TILE // 2 + HUD_H + g.shake_y),
@@ -1954,12 +2321,25 @@ def run_game(player_name, player_char, online=None):
 
         # ── input ──
         actions = set()
-        for event in pygame.event.get():
+        touch_live = not (g.paused or g.in_shop or g.lose)
+        if not touch_live:
+            TOUCH.reset()   # release the stick when a menu opens
+        for event in get_events():
             if event.type == pygame.QUIT:
                 save_current_run("exit", quiet=True)
                 quit_game(g.online)
             if event.type == pygame.VIDEORESIZE:
                 set_window_size(event.w, event.h)
+            if event.type == pygame.APP_WILLENTERBACKGROUND:
+                # Phone: app switched away (it may be closed without notice).
+                save_current_run("background", quiet=True)
+                if g.online is None:
+                    g.paused = True
+                TOUCH.reset()
+            if event.type in (pygame.FINGERDOWN, pygame.FINGERMOTION, pygame.FINGERUP):
+                if touch_live:
+                    actions.update(TOUCH.handle(event))
+                continue
             if event.type == pygame.KEYDOWN:
                 k = event.key
                 if g.paused:
@@ -1990,6 +2370,27 @@ def run_game(player_name, player_char, online=None):
                 if pos is None:
                     continue
                 hit = next((name for name, rect in g.rects.items() if rect.collidepoint(pos)), None)
+                if g.paused:
+                    if hit == "p_resume":
+                        g.paused = False
+                    elif hit == "p_save":
+                        save_current_run("manual"); popup("Game saved.", 1.5)
+                    elif hit == "p_cut":
+                        SAVE_DATA["skip_cutscenes"] = not SAVE_DATA.get("skip_cutscenes"); write_save_data(SAVE_DATA)
+                    elif hit == "p_defeat" and not g.lose:
+                        g.paused = False
+                        actions.add("defeat")
+                    elif hit == "p_menu":
+                        return leave_to_menu()
+                    elif hit == "p_quit":
+                        save_current_run("exit", quiet=True); quit_game(g.online)
+                    continue
+                if g.lose and not g.in_shop and hit in ("l_restart", "l_menu"):
+                    if hit == "l_restart":
+                        actions.add("restart")
+                    else:
+                        return leave_to_menu()
+                    continue
                 if g.in_shop:
                     if hit == "sell": sell_caught_family()
                     elif hit == "leave_shop": leave_shop()
@@ -2015,6 +2416,15 @@ def run_game(player_name, player_char, online=None):
             if keys[pygame.K_UP] or keys[pygame.K_w]: dy -= 1
             if keys[pygame.K_DOWN] or keys[pygame.K_s]: dy += 1
             sprint = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
+            if not dx and not dy and TOUCH.vec != (0.0, 0.0):
+                dx, dy = TOUCH.vec
+                # Holding the stick at the edge sprints; after running dry, rest
+                # until a third of the stamina is back instead of stuttering.
+                if g.stamina <= 0.5:
+                    g.sprint_lock = True
+                elif g.stamina >= g.stamina_cap * 0.33:
+                    g.sprint_lock = False
+                sprint = TOUCH.sprint and not g.sprint_lock
 
         # ── actions ──
         if "restart" in actions and g.lose:
@@ -2113,10 +2523,12 @@ def run_game(player_name, player_char, online=None):
         for timer in ("popup_timer", "save_msg_timer", "stage_msg_timer"):
             setattr(g, timer, max(0.0, getattr(g, timer) - dt))
         if g.stage == "escape" and g.stage_msg_timer <= 0 and dist(g.px, g.py, *exit_cell) < 1.2:
-            say("Press E to open the door.", 0.4)
+            say(key_hint("Press E to open the door.", "Tap OPEN to open the door."), 0.4)
         elif g.stage == "postboss" and g.stage_msg_timer <= 0 and not g.in_shop:
-            if dist(g.px, g.py, *shop_cell) < 1.2: say("Press E to open the shop.", 0.4)
-            elif dist(g.px, g.py, *next_house_cell) < 1.3: say("Press E to start the next house.", 0.4)
+            if dist(g.px, g.py, *shop_cell) < 1.2:
+                say(key_hint("Press E to open the shop.", "Tap SHOP to open the shop."), 0.4)
+            elif dist(g.px, g.py, *next_house_cell) < 1.3:
+                say(key_hint("Press E to start the next house.", "Tap NEXT to start the next house."), 0.4)
 
         # ── network out ──
         if g.online is not None and g.online.connected:
@@ -2209,7 +2621,18 @@ def run_game(player_name, player_char, online=None):
             draw_lose()
         if g.paused:
             draw_pause()
-        present()
+        if TOUCH.enabled:
+            items = []
+            if not (g.paused or g.in_shop or g.lose or g.down):
+                if g.stage == "boss" and g.lf1 is not None and g.lf1_hp > 0:
+                    items.append(("attack", "HIT"))
+                label = use_label()
+                if label:
+                    items.append(("use", label))
+            TOUCH.set_buttons(items)
+            present(TOUCH.draw if touch_live and not g.paused else None)
+        else:
+            present()
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  ENTRY
