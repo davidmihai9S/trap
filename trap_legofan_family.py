@@ -1,27 +1,9 @@
 """
 Trap LEGO FAN1's Family  v5 – realistic map, smooth walking, always-visible rope
-pip install pygame pypresence websockets
+pip install -r requirements.txt
 """
-import pygame, sys, time, math, random, json, os, pathlib, subprocess, tempfile, urllib.request, urllib.error
-
-APP_DIR = pathlib.Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-VERSION_FILE = APP_DIR / "version.json"
-
-def load_version_metadata():
-    meta = {
-        "version": "1.1.0",
-        "update_manifest_url": "",
-    }
-    try:
-        if VERSION_FILE.exists():
-            loaded = json.loads(VERSION_FILE.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                meta.update({k: v for k, v in loaded.items() if k in meta})
-    except Exception as e:
-        print(f"[VERSION] Load failed: {e}")
-    return meta
-
-VERSION_META = load_version_metadata()
+import pygame, sys, time, math, random, json, os, pathlib, shutil
+from p2p_client import P2PSession, new_room_code, clipboard_copy, clipboard_paste
 
 # ── Discord RPC ───────────────────────────────────────────────────────────────
 DISCORD_APP_ID = "1490446446208483471"
@@ -51,9 +33,10 @@ STAMINA_REGEN = 0.55
 TOTAL_MEMBERS = 8
 PER_CATCH     = 11
 LERP_SPEED    = 0.35   # slightly faster visual smoothing
-SAVE_VERSION  = 1
-APP_VERSION    = str(VERSION_META.get("version", "1.1.0"))
-UPDATE_MANIFEST_URL = str(VERSION_META.get("update_manifest_url", ""))
+PLAYER_HP_MAX = 5
+SAVE_SCHEMA_VERSION  = 1
+DEV_SKIP_HUNT_SUFFIX = "#LF1TEST"
+DEV_SKIP_HUNT = False
 
 # ── Colours ───────────────────────────────────────────────────────────────────
 C_BG       = (12, 10, 16)
@@ -195,11 +178,11 @@ def safe_rgba(col, alpha=255, fallback=(255, 255, 255)):
 
 SAVE_ROOT = pathlib.Path(os.environ.get("LOCALAPPDATA") or pathlib.Path.home()) / "TrapLEGOFANFamily"
 SAVE_FILE = SAVE_ROOT / "save.json"
-APP_PATH = pathlib.Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
+INSTALL_PATH = pathlib.Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
 
 def default_save_data():
     return {
-        "version": SAVE_VERSION,
+        "schema_version": SAVE_SCHEMA_VERSION,
         "player_name": "",
         "last_character": None,
         "runs_played": 0,
@@ -208,7 +191,9 @@ def default_save_data():
         "currency": 0,
         "upgrades": {},
         "current_run": None,
+        "install_signature": None,
         "last_saved": None,
+        "cheat_skip_hunt": False,
     }
 
 def load_save_data():
@@ -217,7 +202,7 @@ def load_save_data():
         if SAVE_FILE.exists():
             loaded = json.loads(SAVE_FILE.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                data.update({k: v for k, v in loaded.items() if k in data or k == "version"})
+                data.update({k: v for k, v in loaded.items() if k in data or k == "schema_version"})
     except Exception as e:
         print(f"[SAVE] Load failed: {e}")
     return data
@@ -227,7 +212,7 @@ def write_save_data(data):
         SAVE_ROOT.mkdir(parents=True, exist_ok=True)
         payload = default_save_data()
         payload.update(data or {})
-        payload["version"] = SAVE_VERSION
+        payload["schema_version"] = SAVE_SCHEMA_VERSION
         payload["last_saved"] = time.time()
         SAVE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return True
@@ -237,112 +222,45 @@ def write_save_data(data):
 
 SAVE_DATA = load_save_data()
 
-def version_tuple(v):
-    parts = []
-    for chunk in str(v).split("."):
-        try:
-            parts.append(int(chunk))
-        except Exception:
-            digits = "".join(ch for ch in chunk if ch.isdigit())
-            parts.append(int(digits) if digits else 0)
-    while len(parts) < 3:
-        parts.append(0)
-    return tuple(parts[:3])
-
-def is_newer_version(remote, local):
-    return version_tuple(remote) > version_tuple(local)
-
-def get_app_path():
-    return APP_PATH
-
-def check_for_update():
-    if not UPDATE_MANIFEST_URL:
-        return None
+def current_install_signature():
     try:
-        with urllib.request.urlopen(UPDATE_MANIFEST_URL, timeout=4) as resp:
-            manifest = json.loads(resp.read().decode("utf-8"))
-        remote_version = str(manifest.get("version", "")).strip()
-        remote_url = str(manifest.get("url", "")).strip()
-        notes = str(manifest.get("notes", "")).strip()
-        if remote_version and remote_url and is_newer_version(remote_version, APP_VERSION):
-            return {"version": remote_version, "url": remote_url, "notes": notes}
+        st = INSTALL_PATH.stat()
+        return {
+            "path": str(INSTALL_PATH),
+            "mtime": round(st.st_mtime, 3),
+            "size": st.st_size,
+        }
     except Exception as e:
-        print(f"[UPDATE] Check failed: {e}")
-    return None
+        print(f"[INSTALL] Signature failed: {e}")
+        return {
+            "path": str(INSTALL_PATH),
+            "mtime": None,
+            "size": None,
+        }
 
-def download_file(url, dest_path):
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(url, timeout=15) as resp, open(dest_path, "wb") as out:
-        while True:
-            chunk = resp.read(1024 * 128)
-            if not chunk:
-                break
-            out.write(chunk)
-    return dest_path
-
-def launch_update_worker(target_path, source_path):
-    temp_dir = pathlib.Path(tempfile.gettempdir()) / "TrapLEGOFANFamily"
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    ps1_path = temp_dir / "apply_update.ps1"
-    ps1 = rf"""
-param(
-    [string]$Target,
-    [string]$Source,
-    [int]$Pid
-)
-while (Get-Process -Id $Pid -ErrorAction SilentlyContinue) {{
-    Start-Sleep -Milliseconds 400
-}}
-for ($i = 0; $i -lt 45; $i++) {{
-    try {{
-        Copy-Item -LiteralPath $Source -Destination $Target -Force
-        break
-    }} catch {{
-        Start-Sleep -Milliseconds 400
-    }}
-}}
-Start-Process -FilePath $Target
-"""
-    ps1_path.write_text(ps1, encoding="utf-8")
-    subprocess.Popen(
-        [
-            "powershell",
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(ps1_path),
-            "-Target",
-            str(target_path),
-            "-Source",
-            str(source_path),
-            "-Pid",
-            str(os.getpid()),
-        ],
-        close_fds=True,
-    )
-
-def perform_update(manifest):
-    if not getattr(sys, "frozen", False):
-        print("[UPDATE] Self-update is intended for the packaged EXE build.")
-        return False
+def backup_save_for_new_install():
     try:
-        target_path = get_app_path()
-        temp_dir = pathlib.Path(tempfile.gettempdir()) / "TrapLEGOFANFamily" / "updates"
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        downloaded = temp_dir / target_path.name
-        print(f"[UPDATE] Downloading {manifest['version']}...")
-        download_file(manifest["url"], downloaded)
-        launch_update_worker(target_path, downloaded)
-        print("[UPDATE] Launched updater.")
+        if not SAVE_FILE.exists():
+            return False
+        SAVE_ROOT.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = SAVE_ROOT / f"save.backup.{stamp}.json"
+        shutil.copy2(SAVE_FILE, backup)
+        print(f"[SAVE] Backed up to {backup}")
         return True
     except Exception as e:
-        print(f"[UPDATE] Failed: {e}")
+        print(f"[SAVE] Backup failed: {e}")
         return False
 
-UPDATE_INFO = check_for_update()
+def sync_install_signature():
+    sig = current_install_signature()
+    prev = SAVE_DATA.get("install_signature")
+    if prev and prev != sig:
+        backup_save_for_new_install()
+    SAVE_DATA["install_signature"] = sig
+    write_save_data(SAVE_DATA)
+
+sync_install_signature()
 
 def clamp_window_size(w, h):
     info = pygame.display.Info()
@@ -362,7 +280,7 @@ _init_info = pygame.display.Info()
 _win_w, _win_h = clamp_window_size(min(WIN_W, _init_info.current_w - 80), min(WIN_H, _init_info.current_h - 120))
 window = pygame.display.set_mode((_win_w, _win_h), pygame.RESIZABLE)
 screen = pygame.Surface((WIN_W, WIN_H)).convert_alpha()
-pygame.display.set_caption(f"Trap LEGO FAN 1's Family v{APP_VERSION}")
+pygame.display.set_caption("Trap LEGO FAN 1's Family")
 clock  = pygame.time.Clock()
 
 def present():
@@ -412,6 +330,8 @@ def update_rpc(player_name, caught, progress, start_ts):
             state=f"{player_name} | Progress: {progress}%",
             start=int(start_ts),
             party_size=[caught, TOTAL_MEMBERS],
+            large_image="lf1",
+            large_text="LF1",
         )
     except Exception as e: print(f"[RPC] {e}")
 
@@ -506,24 +426,25 @@ def draw_cage_icon(surf, cx, cy, w=40, h=36):
 #  SCREEN 1 — NAME ENTRY
 # ═════════════════════════════════════════════════════════════════════════════
 def name_entry_screen():
-    player_name=str(SAVE_DATA.get("player_name", "") or ""); cursor_tick=0; error_msg=""
+    global DEV_SKIP_HUNT
+    player_name=""; cursor_tick=0; error_msg=""
     while True:
         clock.tick(FPS); cursor_tick+=1
         for event in pygame.event.get():
             if event.type==pygame.QUIT: pygame.quit(); sys.exit()
             if event.type==pygame.VIDEORESIZE: set_window_size(event.w, event.h)
             if event.type==pygame.KEYDOWN:
-                if event.key==pygame.K_u and UPDATE_INFO:
-                    if perform_update(UPDATE_INFO):
-                        pygame.quit()
-                        if rpc_connected:
-                            try: rpc.close()
-                            except: pass
-                        sys.exit()
                 if event.key==pygame.K_RETURN:
                     n=player_name.strip()
                     if len(n)<2: error_msg="Name must be at least 2 characters!"
-                    else: return n
+                    else:
+                        raw = n
+                        if raw.upper().endswith(DEV_SKIP_HUNT_SUFFIX):
+                            DEV_SKIP_HUNT = True
+                            raw = raw[: -len(DEV_SKIP_HUNT_SUFFIX)].rstrip()
+                            if len(raw) < 2:
+                                raw = "Tester"
+                        return raw
                 elif event.key==pygame.K_BACKSPACE:
                     player_name=player_name[:-1]; error_msg=""
                 elif event.key==pygame.K_ESCAPE: pygame.quit(); sys.exit()
@@ -549,9 +470,6 @@ def name_entry_screen():
         screen.blit(inp,(bx+14,by+12))
         hint=FNT_SMALL.render("Press ENTER to continue",True,(120,120,150))
         screen.blit(hint,(WIN_W//2-hint.get_width()//2,by+bh+14))
-        if UPDATE_INFO:
-            upd=FNT_SMALL.render(f"Update v{UPDATE_INFO['version']} available. Press U to install.",True,(140,200,140))
-            screen.blit(upd,(WIN_W//2-upd.get_width()//2,by+bh+36))
         if error_msg:
             err=FNT_SMALL.render(error_msg,True,(255,80,80))
             screen.blit(err,(WIN_W//2-err.get_width()//2,by+bh+36))
@@ -638,192 +556,233 @@ def char_select_screen(player_name):
 
         present()
 
+
 # ═════════════════════════════════════════════════════════════════════════════
-#  CUTSCENE — capture animation
+#  ONLINE MULTIPLAYER LOBBY
 # ═════════════════════════════════════════════════════════════════════════════
-def play_capture_cutscene(player_name, player_char, member):
-    """
-    Plays a short cutscene:
-      Phase 0 (0-40):  player runs toward member throwing rope/tape
-      Phase 1 (40-80): rope wraps around member, member shakes
-      Phase 2 (80-130): player drags member toward cage
-      Phase 3 (130-180): member thrown into cage, bars slam shut
-      Phase 4 (180-220): fade out with text
-    """
-    DURATION = 220
-    cx = WIN_W//2
-    cy = WIN_H//2 + 30
+def _p2p_text_input(title, prompt, initial="", max_len=20000, allow_paste=True):
+    """Simple full-screen text input used for manual WebRTC signaling codes."""
+    value = (initial or "").replace("\x00", "")
+    tick = 0
+    while True:
+        clock.tick(FPS); tick += 1
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+            if event.type == pygame.VIDEORESIZE:
+                set_window_size(event.w, event.h)
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    return None
+                if event.key == pygame.K_RETURN:
+                    return value.strip()
+                if allow_paste and event.key == pygame.K_v and (event.mod & pygame.KMOD_CTRL):
+                    pasted = clipboard_paste().replace("\x00", "")
+                    if pasted:
+                        value = (value + pasted)[:max_len]
+                    continue
+                if event.key == pygame.K_BACKSPACE:
+                    value = value[:-1]
+                    continue
+                if event.unicode and event.unicode.isprintable() and len(value) < max_len:
+                    value += event.unicode
 
-    # positions
-    p_start_x = cx - 180
-    p_end_x   = cx - 60
-    m_x       = cx + 60
-    cage_x    = cx + 200
-    cage_y    = cy
+        screen.fill(C_BG)
+        for r in range(ROWS):
+            for c in range(COLS):
+                s1, s2 = floor_shade(c, r)
+                pygame.draw.rect(screen, s1 if (c+r)%2==0 else s2, (c*TILE,r*TILE,TILE,TILE))
+        ov=pygame.Surface((WIN_W,WIN_H),pygame.SRCALPHA); ov.fill((0,0,0,210)); screen.blit(ov,(0,0))
+        t=FNT_BIG.render(title,True,C_YELLOW)
+        screen.blit(t,(WIN_W//2-t.get_width()//2,105))
+        p=FNT_HUD.render(prompt,True,C_WHITE)
+        screen.blit(p,(WIN_W//2-p.get_width()//2,165))
+        box=pygame.Rect(70,215,WIN_W-140,180)
+        pygame.draw.rect(screen,(18,17,34),box,border_radius=12)
+        pygame.draw.rect(screen,C_YELLOW,box,2,border_radius=12)
+        # Wrap long codes for readability.
+        shown=value
+        if len(shown) > 420:
+            shown = shown[:180] + " ... " + shown[-180:]
+        lines=[]
+        while shown:
+            lines.append(shown[:82]); shown=shown[82:]
+        if not lines: lines=[""]
+        for i,line in enumerate(lines[:5]):
+            txt=FNT_SMALL.render(line,True,C_WHITE)
+            screen.blit(txt,(box.x+14,box.y+14+i*28))
+        hint=FNT_SMALL.render("CTRL+V paste   ENTER confirm   ESC back",True,(150,150,175))
+        screen.blit(hint,(WIN_W//2-hint.get_width()//2,430))
+        present()
 
-    is_f = (player_char["gender"]=="f")
-    m_col  = member["col"]
-    m_dark = tuple(max(0,c-55) for c in m_col)
 
-    # simple member char appearance (reuse a neutral look)
-    m_char = {"body":m_col,"hair":m_dark,"shirt":m_dark,"pants":(40,40,60)}
-    m_is_f = member["id"] in ("mum","carina","dadsaunt","exwife","niece")
-
-    for frame in range(DURATION):
+def multiplayer_lobby_screen(player_name, player_char):
+    """Metered-assisted lobby; gameplay itself is sent over a direct WebRTC data channel."""
+    error = ""
+    while True:
         clock.tick(FPS)
         for event in pygame.event.get():
-            if event.type==pygame.QUIT: pygame.quit(); sys.exit()
-            if event.type==pygame.VIDEORESIZE: set_window_size(event.w, event.h)
-            if event.type==pygame.KEYDOWN and event.key==pygame.K_ESCAPE:
-                return  # skip cutscene
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+            if event.type == pygame.VIDEORESIZE:
+                set_window_size(event.w, event.h)
+            if event.type == pygame.KEYDOWN:
+                if event.key in (pygame.K_ESCAPE, pygame.K_s):
+                    return None
+                if event.key == pygame.K_h:
+                    room = new_room_code()
+                    sess = P2PSession(player_name, player_char, host=True, room=room)
+                    deadline = time.time() + 45
+                    clipboard_copy(room)
+                    while time.time() < deadline and not sess.connected and not sess.error:
+                        clock.tick(FPS)
+                        for ev in pygame.event.get():
+                            if ev.type == pygame.QUIT:
+                                sess.close(); pygame.quit(); sys.exit()
+                            if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
+                                sess.close(); sess = None; break
+                        if sess is None: break
+                        screen.fill(C_BG)
+                        title = FNT_BIG.render("YOUR ROOM CODE", True, C_YELLOW)
+                        screen.blit(title, (WIN_W//2-title.get_width()//2, 115))
+                        code = FNT_BIG.render(room, True, C_WHITE)
+                        screen.blit(code, (WIN_W//2-code.get_width()//2, 185))
+                        sub = FNT_HUD.render(sess.status, True, C_WHITE)
+                        screen.blit(sub, (WIN_W//2-sub.get_width()//2, 255))
+                        hint = FNT_SMALL.render("Send this 6-character code to your friend. ESC cancels.", True, (170,170,195))
+                        screen.blit(hint, (WIN_W//2-hint.get_width()//2, 315))
+                        present()
+                    if sess is None: continue
+                    if sess.connected: return sess
+                    error = sess.error or "Timed out waiting for a friend to join."
+                    sess.close(); continue
+                if event.key == pygame.K_j:
+                    room = _p2p_text_input("JOIN GAME", "Enter your friend's 6-character room code", "", max_len=12, allow_paste=True)
+                    if room is None: continue
+                    room = "".join(ch for ch in room.upper() if ch.isalnum())
+                    if len(room) != 6:
+                        error = "Room codes must be 6 characters."
+                        continue
+                    sess = P2PSession(player_name, player_char, host=False, room=room)
+                    deadline = time.time() + 45
+                    while time.time() < deadline and not sess.connected and not sess.error:
+                        clock.tick(FPS)
+                        for ev in pygame.event.get():
+                            if ev.type == pygame.QUIT:
+                                sess.close(); pygame.quit(); sys.exit()
+                            if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
+                                sess.close(); sess = None; break
+                        if sess is None: break
+                        screen.fill(C_BG)
+                        title = FNT_BIG.render("JOINING ROOM " + room, True, C_YELLOW)
+                        screen.blit(title, (WIN_W//2-title.get_width()//2, 165))
+                        sub = FNT_HUD.render(sess.status, True, C_WHITE)
+                        screen.blit(sub, (WIN_W//2-sub.get_width()//2, 230))
+                        hint = FNT_SMALL.render("Waiting for the host... ESC cancels.", True, (170,170,195))
+                        screen.blit(hint, (WIN_W//2-hint.get_width()//2, 285))
+                        present()
+                    if sess is None: continue
+                    if sess.connected: return sess
+                    error = sess.error or "Timed out. Check the room code and try again."
+                    sess.close(); continue
 
-        t = frame / DURATION
-        screen.fill((5,4,8))
-
-        # background — blurred dark room suggestion
-        pygame.draw.rect(screen,(15,12,22),(cx-260,cy-160,520,230),border_radius=18)
-        pygame.draw.rect(screen,(30,25,45),(cx-260,cy-160,520,230),2,border_radius=18)
-
-        # ── Phase 0: player runs in ──
-        if frame < 40:
-            pf = frame/40
-            px2 = int(lerp(p_start_x, p_end_x, pf))
-            leg = math.sin(frame*0.4)*0.8
-            arm = math.sin(frame*0.4+math.pi)*0.8
-            draw_person(screen, px2, cy, player_char, size=20,
-                       face_dir=1, leg_swing=leg, arm_swing=arm, is_female=is_f)
-            # member stands nervously
-            draw_person(screen, m_x, cy, m_char, size=18,
-                       face_dir=-1, bob=int(math.sin(frame*0.3)*1), is_female=m_is_f)
-            # rope coil held by player
-            pygame.draw.circle(screen, C_ROPE, (px2+18, cy-10), 6, 2)
-            pygame.draw.circle(screen, C_ROPE, (px2+18, cy-10), 4, 2)
-
-        # ── Phase 1: rope throw ──
-        elif frame < 80:
-            pf = (frame-40)/40
-            # rope arc from player to member
-            rope_x = int(lerp(p_end_x+20, m_x, pf))
-            rope_y = int(cy - math.sin(pf*math.pi)*60)
-            # player standing
-            draw_person(screen, p_end_x, cy, player_char, size=20,
-                       face_dir=1, arm_swing=math.pi*0.5, is_female=is_f)
-            # member reacting — growing ! above head
-            shake = int(math.sin(frame*1.2)*3) if pf>0.7 else 0
-            draw_person(screen, m_x+shake, cy, m_char, size=18,
-                       face_dir=-1, is_female=m_is_f)
-            # rope line
-            pygame.draw.line(screen, C_ROPE, (p_end_x+18, cy-10), (rope_x, rope_y), 2)
-            pygame.draw.circle(screen, C_ROPE, (rope_x, rope_y), 5)
-            # ! marker appears on impact
-            if pf > 0.8:
-                a2 = int((pf-0.8)/0.2*255)
-                excl = FNT_BIG.render("!", True, C_RED)
-                excl.set_alpha(a2)
-                screen.blit(excl,(m_x-excl.get_width()//2, cy-70))
-
-        # ── Phase 2: drag toward cage ──
-        elif frame < 130:
-            pf = (frame-80)/50
-            drag_x = int(lerp(m_x, cage_x-40, pf))
-            drag_y = cy + int(math.sin(pf*math.pi)*10)
-            # player drags
-            draw_person(screen, int(lerp(p_end_x, cage_x-80, pf)), cy,
-                       player_char, size=20, face_dir=1,
-                       leg_swing=math.sin(frame*0.35)*0.6, is_female=is_f)
-            # member dragged — tilted, shaking
-            shake2 = int(math.sin(frame*2)*4)
-            draw_person(screen, drag_x+shake2, drag_y, m_char, size=16,
-                       face_dir=-1, is_female=m_is_f)
-            # rope between them
-            pygame.draw.line(screen, C_ROPE,
-                (int(lerp(p_end_x,cage_x-80,pf))+18, cy-5),
-                (drag_x, drag_y-5), 2)
-            # cage on right (drawn fully opaque)
-            draw_cage_icon(screen, cage_x+20, cage_y, w=50, h=44)
-
-        # ── Phase 3: throw into cage ──
-        elif frame < 180:
-            pf = (frame-130)/50
-            # arc into cage
-            throw_x = int(lerp(cage_x-40, cage_x+10, pf))
-            throw_y = int(cy - math.sin(pf*math.pi)*50)
-            # player celebrating
-            draw_person(screen, cage_x-80, cy, player_char, size=20,
-                       face_dir=1,
-                       arm_swing=math.sin(frame*0.2)*1.2 if pf>0.5 else 0.5,
-                       is_female=is_f)
-            # member flying into cage — shrink as they go in
-            scale = max(8, int(16*(1-pf*0.5)))
-            draw_person(screen, throw_x, throw_y, m_char, size=scale,
-                       face_dir=-1, is_female=m_is_f)
-            # cage (always visible, no alpha fade to avoid error)
-            draw_cage_icon(screen, cage_x+20, cage_y, w=50, h=44)
-            # stars/impact
-            if pf > 0.8:
-                for s in range(6):
-                    sang = s*(math.pi/3)+frame*0.2
-                    sx2 = throw_x+int(math.cos(sang)*20*pf)
-                    sy2 = throw_y+int(math.sin(sang)*20*pf)
-                    pygame.draw.circle(screen,C_YELLOW,(sx2,sy2),3)
-
-        # ── Phase 4: fade to text ──
-        else:
-            pf = (frame-180)/40
-            draw_person(screen, cage_x-80, cy, player_char, size=20,
-                       face_dir=1, arm_swing=0.4, is_female=is_f)
-            draw_cage_icon(screen, cage_x+20, cage_y, w=50, h=44)
-            # member tiny inside cage
-            draw_person(screen, cage_x+20, cage_y+8, m_char, size=8,
-                       face_dir=-1, is_female=m_is_f)
-            # text fade in
-            a2=int(min(1,pf*2)*255)
-            msg=FNT_POP.render(f"{member['name']} has been trapped!",True,C_YELLOW)
-            msg.set_alpha(a2)
-            screen.blit(msg,(WIN_W//2-msg.get_width()//2, cy+110))
-            sub=FNT_SMALL.render("(Press any key to continue)",True,(140,140,160))
-            sub.set_alpha(a2)
-            screen.blit(sub,(WIN_W//2-sub.get_width()//2, cy+140))
-            if pf>=0.9:
-                present()
-                # wait for keypress
-                waiting=True
-                while waiting:
-                    clock.tick(FPS)
-                    for ev in pygame.event.get():
-                        if ev.type==pygame.QUIT: pygame.quit(); sys.exit()
-                        if ev.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN):
-                            waiting=False
-                    present()
-                return
-
-        # title bar during cutscene
-        pygame.draw.rect(screen,C_HUD_BG,(0,0,WIN_W,36))
-        lbl=FNT_MED.render(f"CAUGHT!  {member['name']}  —  skip: ESC",True,(140,140,160))
-        screen.blit(lbl,(10,10))
+        screen.fill(C_BG)
+        for r in range(ROWS):
+            for c in range(COLS):
+                s1, s2 = floor_shade(c, r)
+                pygame.draw.rect(screen, s1 if (c+r)%2==0 else s2, (c*TILE,r*TILE,TILE,TILE))
+        ov = pygame.Surface((WIN_W,WIN_H), pygame.SRCALPHA); ov.fill((0,0,0,205)); screen.blit(ov,(0,0))
+        title = FNT_BIG.render("ONLINE P2P", True, C_YELLOW)
+        screen.blit(title, (WIN_W//2-title.get_width()//2, 105))
+        sub = FNT_HUD.render(f"Playing as {player_name}", True, C_WHITE)
+        screen.blit(sub, (WIN_W//2-sub.get_width()//2, 160))
+        lines = [
+            ("[H] HOST GAME", "Generate a short room code and wait for your friend"),
+            ("[J] JOIN GAME", "Enter your friend's 6-character room code"),
+            ("[S] PLAY SOLO", "Continue without multiplayer"),
+        ]
+        y = 245
+        for head, desc in lines:
+            h = FNT_HUD.render(head, True, C_YELLOW if head[1] in "HJ" else C_WHITE)
+            d = FNT_SMALL.render(desc, True, (145,145,170))
+            screen.blit(h, (WIN_W//2-260,y)); screen.blit(d, (WIN_W//2-260,y+28)); y += 82
+        info = FNT_SMALL.render("Room setup uses Metered; game traffic is sent directly over WebRTC P2P.", True, (135,175,205))
+        screen.blit(info, (WIN_W//2-info.get_width()//2, 500))
+        if error:
+            err = FNT_SMALL.render(error, True, C_RED)
+            screen.blit(err, (WIN_W//2-err.get_width()//2, WIN_H-48))
         present()
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  MAIN GAME
 # ═════════════════════════════════════════════════════════════════════════════
-def run_game(player_name, player_char):
+def run_game(player_name, player_char, online=None):
+    global DEV_SKIP_HUNT
     start_time=time.time()
     caught=0; progress=0
+    remote_players={}
+    if online is not None:
+        for pl in getattr(online, "initial_players", []):
+            if pl.get("id") != online.client_id:
+                remote_players[pl.get("id", "remote")] = {
+                    "name": pl.get("name", "Player"), "character": pl.get("character", {}),
+                    "x": float(pl.get("x", 1.0)), "y": float(pl.get("y", 1.0)),
+                    "vx": float(pl.get("x", 1.0)), "vy": float(pl.get("y", 1.0)), "face": 1
+                }
+    net_stage_sent=""
+    net_caught_sent=set()
+    net_host=False
+    if online is not None:
+        net_host = bool(getattr(online, "is_host", False))
     particles=[]; popup_msg=""; popup_timer=0.0
     win=False; lose=False; loss_msg=""; tick=0; rpc_timer=0.0
     shake_x=0; shake_y=0; shake_timer=0
     pending_cutscene=None
     save_status_msg=""
     save_status_timer=0.0
+    autosave_timer=0.0
+    campaign_stage="family"
+    stage_msg=""
+    stage_msg_timer=0.0
+    outside_timer=0.0
     hud_quit_rect = pygame.Rect(0, 0, 0, 0)
     hud_defeat_rect = pygame.Rect(0, 0, 0, 0)
     hud_save_rect = pygame.Rect(0, 0, 0, 0)
+    shop_sell_rect = pygame.Rect(0, 0, 0, 0)
+    shop_speed_rect = pygame.Rect(0, 0, 0, 0)
+    shop_stamina_rect = pygame.Rect(0, 0, 0, 0)
+    shop_attack_rect = pygame.Rect(0, 0, 0, 0)
+    shop_hint_rect = pygame.Rect(0, 0, 0, 0)
+    shop_continue_rect = pygame.Rect(0, 0, 0, 0)
+    player_hp=PLAYER_HP_MAX
+    lf1_hp=0
+    lf1=None
+    house_index=1
+    boss_hit_cooldown=0.0
+    player_hurt_cooldown=0.0
+    lf1_path_recalc=0.0
+    lf1_path=[]
+    exit_cell=(13, 18)
+    shop_cell=(23, 17)
+    next_house_cell=(20, 14)
+    upgrades=dict(SAVE_DATA.get("upgrades") or {})
+    speed_level=int(upgrades.get("speed", 0))
+    stamina_level=int(upgrades.get("stamina", 0))
+    attack_level=int(upgrades.get("attack", 0))
+    hint_level=int(upgrades.get("hint", 0))
+    currency=int(SAVE_DATA.get("currency", 0))
+    walk_speed=PLAYER_SPEED + speed_level * 0.012
+    sprint_speed=SPRINT_SPEED + speed_level * 0.018
+    stamina_cap=STAMINA_MAX + stamina_level * 20
+    stamina_regen=STAMINA_REGEN + stamina_level * 0.06
+    attack_power=1 + attack_level
+    hint_bonus=hint_level
 
     # actual logical positions
     px,py=1.0,1.0
     # visual (lerped) positions
     vx,vy=1.0,1.0
-    stamina=float(STAMINA_MAX)
+    stamina=float(stamina_cap)
     move_dir_x=1
 
     is_female=(player_char["gender"]=="f")
@@ -841,8 +800,20 @@ def run_game(player_name, player_char):
             "vx2":math.cos(ang)*ROAM_SPEED,"vy2":math.sin(ang)*ROAM_SPEED,
             "vis_x":float(cell[0]),"vis_y":float(cell[1]),
             "move_timer":random.randint(80,200),
-            "alert_anim":0,"fleeing":False,"caught":False,"stuck_timer":0,
+            "alert_anim":0,"fleeing":False,"caught":False,"sold":False,"stuck_timer":0,
+            "sell_value":max(8, int(round(12 + (1.3 - fam.get("speed_mult", 1.0)) * 14))),
         })
+
+    if DEV_SKIP_HUNT:
+        for m in members:
+            m["caught"] = True
+            m["sold"] = False
+        caught = TOTAL_MEMBERS
+        progress = 100
+        campaign_stage = "escape"
+        stage_msg = "Cheat active: family hunt skipped."
+        stage_msg_timer = 2.4
+        DEV_SKIP_HUNT = False
 
     update_rpc(player_name,caught,progress,start_time)
 
@@ -853,18 +824,25 @@ def run_game(player_name, player_char):
         SAVE_DATA["runs_played"] = int(SAVE_DATA.get("runs_played", 0))
         SAVE_DATA["best_caught"] = max(int(SAVE_DATA.get("best_caught", 0)), caught)
         SAVE_DATA["best_progress"] = max(int(SAVE_DATA.get("best_progress", 0)), progress)
-        SAVE_DATA["currency"] = int(SAVE_DATA.get("currency", 0))
+        SAVE_DATA["currency"] = int(currency)
+        SAVE_DATA["upgrades"] = upgrades
         SAVE_DATA["current_run"] = {
             "player_name": player_name,
             "character": player_char.get("label"),
             "caught": caught,
             "progress": progress,
+            "stage": campaign_stage,
             "win": win,
             "lose": lose,
+            "player_hp": player_hp,
+            "boss_hp": lf1_hp,
+            "currency": currency,
             "stamina": round(stamina, 2),
             "timestamp": time.time(),
             "source": source,
+            "upgrades": upgrades,
         }
+        SAVE_DATA["install_signature"] = current_install_signature()
         if write_save_data(SAVE_DATA):
             save_status_msg = "Saved."
             save_status_timer = 1.6
@@ -888,7 +866,7 @@ def run_game(player_name, player_char):
 
     def draw_final_hint():
         remaining = [m for m in members if not m["caught"]]
-        if len(remaining) > 2:
+        if len(remaining) > 2 + hint_bonus:
             return
         if not remaining:
             return
@@ -908,8 +886,272 @@ def run_game(player_name, player_char):
         hint_surf.blit(txt, (cx - txt.get_width() // 2, 22))
         screen.blit(hint_surf, (0, 0))
 
+    def draw_stage_banner():
+        if lose:
+            return
+        if campaign_stage == "family":
+            title, subtitle = "TRAP THE FAMILY", "Find everyone in the house"
+        elif campaign_stage == "escape":
+            title, subtitle = "ESCAPE THE HOUSE", "Press E at the front door"
+        elif campaign_stage == "outside":
+            title, subtitle = "YOU'RE OUTSIDE", "Keep running"
+        elif campaign_stage == "boss":
+            title, subtitle = "LF1 IS COMING", "Use SPACE to strike when close"
+        elif campaign_stage == "postboss":
+            title, subtitle = "FIND THE SHOP", "Follow the arrows to the shop"
+        elif campaign_stage == "travel":
+            title, subtitle = "GO TO THE NEXT HOUSE", "Follow the arrows to the next marker"
+        elif campaign_stage == "shop":
+            title, subtitle = "BUY / SELL", "Sell trapped family, then buy upgrades"
+        else:
+            return
+
+        pulse = 170 + int(50 * (0.5 + 0.5 * math.sin(tick * 0.12)))
+        box_w = min(WIN_W - 120, 720)
+        box_h = 54
+        box = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
+        box.fill((12, 10, 18, 170))
+        pygame.draw.rect(box, (255, 220, 120, pulse), (0, 0, box_w, box_h), 2, border_radius=12)
+        title_s = FNT_TITLE.render(title, True, (255, 230, 140))
+        sub_s = FNT_SMALL.render(subtitle, True, (210, 210, 230))
+        box.blit(title_s, (box_w // 2 - title_s.get_width() // 2, 6))
+        box.blit(sub_s, (box_w // 2 - sub_s.get_width() // 2, 30))
+        screen.blit(box, (WIN_W // 2 - box_w // 2, 66))
+
+    def draw_exit_door(ox, oy):
+        ex_c, ex_r = exit_cell
+        x = ex_c * TILE + ox
+        y = ex_r * TILE + oy + 64
+        glow = pygame.Surface((TILE + 24, TILE + 24), pygame.SRCALPHA)
+        pygame.draw.ellipse(glow, (255, 220, 90, 80), (0, 0, TILE + 24, TILE + 24))
+        screen.blit(glow, (x - 12, y - 12))
+        pygame.draw.rect(screen, (88, 46, 28), (x + 10, y + 6, TILE - 20, TILE - 8), border_radius=5)
+        pygame.draw.rect(screen, (190, 150, 70), (x + 14, y + 10, TILE - 28, TILE - 16), 2, border_radius=4)
+        pygame.draw.circle(screen, (235, 200, 100), (x + TILE - 18, y + TILE // 2), 3)
+
+    def draw_shopfront(ox, oy):
+        sc, sr = shop_cell
+        x = sc * TILE + ox
+        y = sr * TILE + oy + 64
+        glow = pygame.Surface((TILE + 30, TILE + 30), pygame.SRCALPHA)
+        pygame.draw.ellipse(glow, (180, 220, 255, 55), (0, 0, TILE + 30, TILE + 30))
+        screen.blit(glow, (x - 15, y - 15))
+        pygame.draw.rect(screen, (34, 42, 58), (x + 4, y + 4, TILE - 8, TILE - 8), border_radius=6)
+        pygame.draw.rect(screen, (80, 120, 170), (x + 8, y + 8, TILE - 16, 12), border_radius=4)
+        pygame.draw.rect(screen, (190, 220, 255), (x + 10, y + 12, TILE - 20, 8), border_radius=3)
+        pygame.draw.rect(screen, (74, 52, 30), (x + 14, y + 20, TILE - 28, TILE - 24), border_radius=4)
+        pygame.draw.rect(screen, (220, 210, 160), (x + 18, y + 24, TILE - 36, TILE - 32), 2, border_radius=4)
+        sign = FNT_SMALL.render("BUY / SELL", True, (255, 235, 160))
+        screen.blit(sign, (x + TILE // 2 - sign.get_width() // 2, y - 14))
+
+    def draw_next_house_marker(ox, oy):
+        nc, nr = next_house_cell
+        x = nc * TILE + ox
+        y = nr * TILE + oy + 64
+        glow = pygame.Surface((TILE + 38, TILE + 38), pygame.SRCALPHA)
+        pygame.draw.ellipse(glow, (255, 220, 120, 70), (0, 0, TILE + 38, TILE + 38))
+        screen.blit(glow, (x - 19, y - 19))
+        pygame.draw.rect(screen, (72, 58, 46), (x + 8, y + 10, TILE - 16, TILE - 12), border_radius=6)
+        pygame.draw.rect(screen, (205, 180, 110), (x + 12, y + 14, TILE - 24, TILE - 20), 2, border_radius=5)
+        door = pygame.draw.rect(screen, (120, 86, 54), (x + 18, y + 20, TILE - 36, TILE - 24), border_radius=4)
+        pygame.draw.circle(screen, (240, 215, 120), (door.right - 4, door.centery), 3)
+        label = FNT_SMALL.render("NEXT HOUSE", True, (255, 230, 140))
+        screen.blit(label, (x + TILE // 2 - label.get_width() // 2, y - 16))
+
+    def find_grid_path(start, goal):
+        if start == goal:
+            return [start]
+        from collections import deque
+        q = deque([start])
+        prev = {start: None}
+        while q:
+            c, r = q.popleft()
+            if (c, r) == goal:
+                break
+            for dc, dr in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nc, nr = c + dc, r + dr
+                if not (0 <= nc < COLS and 0 <= nr < ROWS):
+                    continue
+                if LEVEL[nr][nc] == 1:
+                    continue
+                nxt = (nc, nr)
+                if nxt in prev:
+                    continue
+                prev[nxt] = (c, r)
+                q.append(nxt)
+        if goal not in prev:
+            return []
+        path = []
+        cur = goal
+        while cur is not None:
+            path.append(cur)
+            cur = prev[cur]
+        path.reverse()
+        return path
+
+    def draw_objective_path(ox, oy):
+        if campaign_stage == "escape":
+            target = exit_cell
+            color = (255, 220, 120, 80)
+        elif campaign_stage == "postboss":
+            target = shop_cell
+            color = (180, 220, 255, 70)
+        elif campaign_stage == "travel":
+            target = next_house_cell
+            color = (255, 220, 120, 75)
+        else:
+            return
+        start = (int(px), int(py))
+        path = find_grid_path(start, target)
+        if len(path) < 2:
+            return
+        surf = pygame.Surface((WIN_W, WIN_H), pygame.SRCALPHA)
+        for i in range(1, len(path)):
+            c1, r1 = path[i - 1]
+            c2, r2 = path[i]
+            x1 = c1 * TILE + TILE // 2 + ox
+            y1 = r1 * TILE + TILE // 2 + oy + 64
+            x2 = c2 * TILE + TILE // 2 + ox
+            y2 = r2 * TILE + TILE // 2 + oy + 64
+            pygame.draw.line(surf, color, (x1, y1), (x2, y2), 3)
+            if i % 2 == 1:
+                ang = math.atan2(y2 - y1, x2 - x1)
+                tip = (x2, y2)
+                left = (x2 - math.cos(ang - 0.45) * 8, y2 - math.sin(ang - 0.45) * 8)
+                right = (x2 - math.cos(ang + 0.45) * 8, y2 - math.sin(ang + 0.45) * 8)
+                pygame.draw.polygon(surf, color, [tip, left, right])
+        screen.blit(surf, (0, 0))
+
+    def spawn_lf1():
+        nonlocal lf1, lf1_hp, stage_msg, stage_msg_timer, boss_hit_cooldown, player_hurt_cooldown
+        if campaign_stage in ("outside", "boss", "postboss", "shop"):
+            spawn_c = max(2, min(COLS - 3, int(px)))
+            spawn_r = 3
+            if abs(spawn_c - int(px)) < 3:
+                spawn_c = max(2, min(COLS - 3, spawn_c + 6))
+        else:
+            spawn_c, spawn_r = rand_floor_far(int(px), int(py), min_dist=9)
+        lf1 = {
+            "x": float(spawn_c),
+            "y": float(spawn_r),
+            "vis_x": float(spawn_c),
+            "vis_y": float(spawn_r),
+            "vx2": 0.0,
+            "vy2": 0.0,
+            "walk": 0.0,
+        }
+        lf1_hp = 8 + attack_level * 2
+        boss_hit_cooldown = 0.0
+        player_hurt_cooldown = 0.0
+        stage_msg = "LF1 spotted you!"
+        stage_msg_timer = 2.2
+
+    def start_new_house(reason="next_house"):
+        nonlocal members, caught, progress, particles, popup_msg, popup_timer
+        nonlocal win, lose, loss_msg, shake_x, shake_y, shake_timer, pending_cutscene
+        nonlocal campaign_stage, stage_msg, stage_msg_timer, outside_timer, lf1, lf1_hp
+        nonlocal boss_hit_cooldown, player_hurt_cooldown, lf1_path_recalc, lf1_path
+        nonlocal px, py, vx, vy, stamina, move_dir_x, player_hp, house_index
+
+        house_index += 1
+        caught = 0
+        progress = 0
+        player_hp = PLAYER_HP_MAX
+        lf1 = None
+        lf1_hp = 0
+        boss_hit_cooldown = 0.0
+        player_hurt_cooldown = 0.0
+        lf1_path_recalc = 0.0
+        lf1_path = []
+        outside_timer = 0.0
+        win = False
+        lose = False
+        loss_msg = ""
+        pending_cutscene = None
+        particles.clear()
+        popup_msg = ""
+        popup_timer = 0.0
+        shake_x = 0
+        shake_y = 0
+        shake_timer = 0
+        px, py = 1.0, 1.0
+        vx, vy = 1.0, 1.0
+        stamina = float(stamina_cap)
+        move_dir_x = 1
+
+        new_members = []
+        used_cells = set()
+        spawn_zones = random.sample(SPAWN_ZONES, k=len(FAMILY))
+        for fam, zone in zip(FAMILY, spawn_zones):
+            cell = rand_floor_in_zone(zone, used_cells)
+            used_cells.add(cell)
+            ang = random.uniform(0, 2 * math.pi)
+            new_members.append({
+                **fam,
+                "x": float(cell[0]), "y": float(cell[1]),
+                "vx2": math.cos(ang) * ROAM_SPEED, "vy2": math.sin(ang) * ROAM_SPEED,
+                "vis_x": float(cell[0]), "vis_y": float(cell[1]),
+                "move_timer": random.randint(80, 200),
+                "alert_anim": 0, "fleeing": False, "caught": False, "sold": False, "stuck_timer": 0,
+                "sell_value": max(8, int(round(12 + (1.3 - fam.get("speed_mult", 1.0)) * 14))),
+            })
+        members = new_members
+
+        campaign_stage = "family"
+        stage_msg = f"House {house_index}: trap them again."
+        stage_msg_timer = 2.5
+        save_current_run(reason)
+        update_rpc(player_name, caught, progress, start_time)
+
+    def buy_upgrade(key, label, cost):
+        nonlocal currency, save_status_msg, save_status_timer
+        if currency < cost:
+            save_status_msg = "Not enough coins."
+            save_status_timer = 1.5
+            return False
+        currency -= cost
+        upgrades[key] = int(upgrades.get(key, 0)) + 1
+        SAVE_DATA["currency"] = currency
+        SAVE_DATA["upgrades"] = upgrades
+        save_current_run(f"buy_{key}")
+        save_status_msg = f"Bought {label}."
+        save_status_timer = 1.5
+        return True
+
+    def sell_caught_family():
+        nonlocal currency, save_status_msg, save_status_timer
+        sold_members = []
+        total_value = 0
+        for m in members:
+            if m["caught"] and not m.get("sold"):
+                m["sold"] = True
+                total_value += int(m.get("sell_value", PER_CATCH))
+                sold_members.append(m["name"])
+        if not sold_members:
+            save_status_msg = "Nothing left to sell."
+            save_status_timer = 1.5
+            return False
+        currency += total_value
+        SAVE_DATA["currency"] = currency
+        save_current_run("sell_family")
+        save_status_msg = f"Sold {len(sold_members)} family for {total_value} coins."
+        save_status_timer = 2.0
+        return True
+
+    def shop_cost(key):
+        lvl = int(upgrades.get(key, 0))
+        base, step = {
+            "speed": (18, 10),
+            "stamina": (18, 10),
+            "attack": (24, 14),
+            "hint": (12, 8),
+        }[key]
+        return base + lvl * step
+
     def wall_at(gx,gy):
         c,r=int(gx),int(gy)
+        if campaign_stage in ("outside", "boss", "postboss", "shop", "travel"):
+            return c<0 or c>=COLS or r<0 or r>=ROWS
         if c<0 or c>=COLS or r<0 or r>=ROWS: return True
         return LEVEL[r][c]==1
 
@@ -927,6 +1169,37 @@ def run_game(player_name, player_char):
                 "life":random.randint(25,60),"col":base_col,"r":random.randint(2,5)})
 
     def draw_map(ox,oy):
+        if campaign_stage in ("outside", "boss", "postboss", "shop", "travel"):
+            for r in range(ROWS):
+                for c in range(COLS):
+                    x,y=c*TILE+ox,r*TILE+oy+64
+                    grass = (34, 52, 36) if (c+r)%2==0 else (28, 46, 32)
+                    pygame.draw.rect(screen, grass, (x,y,TILE,TILE))
+                    pygame.draw.rect(screen,(0,0,0,18),(x,y,TILE,1))
+                    pygame.draw.rect(screen,(0,0,0,18),(x,y,1,TILE))
+
+            # house facade / driveway
+            pygame.draw.rect(screen, (64, 54, 46), (4*TILE+ox, 2*TILE+oy+64, 18*TILE, 8*TILE), border_radius=18)
+            pygame.draw.rect(screen, (92, 78, 64), (6*TILE+ox, 4*TILE+oy+64, 14*TILE, 5*TILE), border_radius=12)
+            pygame.draw.rect(screen, (42, 38, 44), (11*TILE+ox, 7*TILE+oy+64, 4*TILE, 3*TILE), border_radius=8)
+            pygame.draw.rect(screen, (170, 140, 82), (12*TILE+ox+10, 7*TILE+oy+64+8, TILE-20, TILE+18), border_radius=5)
+            pygame.draw.rect(screen, (240, 220, 160), (12*TILE+ox+16, 7*TILE+oy+64+14, TILE-32, TILE+6), 2, border_radius=4)
+            pygame.draw.rect(screen, (130, 110, 72), (12*TILE+ox+18, 8*TILE+oy+64+18, TILE-36, 10), border_radius=3)
+            pygame.draw.circle(screen, (235, 200, 100), (13*TILE+ox+TILE//2+6, 8*TILE+oy+64+TILE//2+6), 3)
+            pygame.draw.rect(screen, (86, 84, 104), (6*TILE+ox+10, 3*TILE+oy+64+10, 3*TILE, 2*TILE-18), border_radius=8)
+            pygame.draw.rect(screen, (86, 84, 104), (16*TILE+ox+6, 3*TILE+oy+64+10, 3*TILE, 2*TILE-18), border_radius=8)
+
+            # yard path to the shop area
+            for rr in range(12, 18):
+                for cc in range(10, 16):
+                    x,y=cc*TILE+ox,rr*TILE+oy+64
+                    pygame.draw.rect(screen, (88, 84, 70), (x,y,TILE,TILE))
+                    pygame.draw.rect(screen,(0,0,0,16),(x,y,TILE,1))
+            draw_shopfront(ox, oy)
+            if campaign_stage == "travel":
+                draw_next_house_marker(ox, oy)
+            return
+
         for r in range(ROWS):
             for c in range(COLS):
                 x,y=c*TILE+ox,r*TILE+oy+64
@@ -969,6 +1242,11 @@ def run_game(player_name, player_char):
         pygame.draw.rect(screen, (126, 110, 84), (13*TILE+ox+12, 11*TILE+oy+64+14, TILE-24, TILE-28), border_radius=5)
         pygame.draw.rect(screen, (70, 64, 82), (14*TILE+ox+8, 12*TILE+oy+64+4, TILE-16, 12), border_radius=3)
 
+        if campaign_stage in ("escape", "boss"):
+            draw_exit_door(ox, oy)
+        if campaign_stage in ("postboss", "shop"):
+            draw_shopfront(ox, oy)
+
     def draw_hud(stam):
         nonlocal hud_quit_rect, hud_defeat_rect, hud_save_rect
         pygame.draw.rect(screen,C_HUD_BG,(0,0,WIN_W,64))
@@ -993,10 +1271,32 @@ def run_game(player_name, player_char):
         pygame.draw.rect(screen,(100,100,130),(sx2,sy2,sw,sh2),1,border_radius=5)
         sl=FNT_SMALL.render("SPRINT",True,(100,100,130))
         screen.blit(sl,(sx2+sw+6,sy2-1))
+        hp_bar_x, hp_bar_y, hp_bar_w, hp_bar_h = 12, 48, 120, 8
+        pygame.draw.rect(screen, C_BAR_BG, (hp_bar_x, hp_bar_y, hp_bar_w, hp_bar_h), border_radius=4)
+        hp_fill = int(hp_bar_w * max(0, player_hp) / PLAYER_HP_MAX)
+        if hp_fill > 0:
+            pygame.draw.rect(screen, (255, 110, 110), (hp_bar_x, hp_bar_y, hp_fill, hp_bar_h), border_radius=4)
+        pygame.draw.rect(screen, C_WHITE, (hp_bar_x, hp_bar_y, hp_bar_w, hp_bar_h), 1, border_radius=4)
+        hp_lbl = FNT_SMALL.render(f"HP {player_hp}/{PLAYER_HP_MAX}", True, (255, 185, 185))
+        screen.blit(hp_lbl, (hp_bar_x + hp_bar_w + 6, hp_bar_y - 6))
         ct=FNT_HUD.render(f"Caught: {caught}/{TOTAL_MEMBERS}",True,C_WHITE)
         screen.blit(ct,(WIN_W-ct.get_width()-12,8))
-        ht=FNT_SMALL.render("WASD=move  SHIFT=sprint",True,(90,90,120))
-        screen.blit(ht,(WIN_W-ht.get_width()-12,36))
+        money=FNT_SMALL.render(f"Coins: {currency}",True,(240,210,120))
+        screen.blit(money,(WIN_W-money.get_width()-12,30))
+        if campaign_stage == "family":
+            tip_text = "WASD/Arrows move  SHIFT sprint  SAVE/DEFEAT/QUIT buttons on top"
+        elif campaign_stage == "escape":
+            tip_text = "WASD/Arrows move  SHIFT sprint  E open the door"
+        elif campaign_stage == "outside" or campaign_stage == "boss":
+            tip_text = "WASD/Arrows move  SHIFT sprint  SPACE attack LF1"
+        elif campaign_stage == "postboss":
+            tip_text = "WASD/Arrows move  SHIFT sprint  E enter the shop"
+        elif campaign_stage == "travel":
+            tip_text = "WASD/Arrows move  SHIFT sprint  E start the next house"
+        else:
+            tip_text = "WASD/Arrows move  SHIFT sprint"
+        ht=FNT_SMALL.render(tip_text,True,(90,90,120))
+        screen.blit(ht,(WIN_W-ht.get_width()-12,48))
         hud_save_rect = pygame.Rect(WIN_W-214, 34, 60, 20)
         hud_defeat_rect = pygame.Rect(WIN_W-148, 34, 60, 20)
         hud_quit_rect = pygame.Rect(WIN_W-82, 34, 60, 20)
@@ -1012,9 +1312,20 @@ def run_game(player_name, player_char):
         screen.blit(s_txt,(hud_save_rect.centerx-s_txt.get_width()//2,hud_save_rect.centery-s_txt.get_height()//2))
         screen.blit(d_txt,(hud_defeat_rect.centerx-d_txt.get_width()//2,hud_defeat_rect.centery-d_txt.get_height()//2))
         screen.blit(q_txt,(hud_quit_rect.centerx-q_txt.get_width()//2,hud_quit_rect.centery-q_txt.get_height()//2))
+        if campaign_stage == "boss" and lf1_hp > 0:
+            bx2, by2, bw2, bh2 = WIN_W//2-110, 50, 220, 8
+            pygame.draw.rect(screen, C_BAR_BG, (bx2, by2, bw2, bh2), border_radius=4)
+            fw2 = int(bw2 * lf1_hp / max(1, 8 + attack_level * 2))
+            pygame.draw.rect(screen, (255, 110, 110), (bx2, by2, fw2, bh2), border_radius=4)
+            pygame.draw.rect(screen, C_WHITE, (bx2, by2, bw2, bh2), 1, border_radius=4)
+            boss_txt = FNT_SMALL.render("LF1", True, (255, 150, 150))
+            screen.blit(boss_txt, (bx2 + bw2//2 - boss_txt.get_width()//2, by2 - 12))
         if save_status_timer > 0 and save_status_msg:
             st=FNT_SMALL.render(save_status_msg,True,(170,220,170))
             screen.blit(st,(WIN_W-st.get_width()-12,56))
+        if stage_msg_timer > 0 and stage_msg:
+            msg=FNT_MED.render(stage_msg,True,(255,230,160))
+            screen.blit(msg,(WIN_W//2-msg.get_width()//2,64))
 
     def draw_popup(msg,alpha_f):
         txt=FNT_POP.render(msg,True,C_YELLOW)
@@ -1026,6 +1337,67 @@ def run_game(player_name, player_char):
         screen.blit(box,(x,y))
         ts=pygame.Surface(txt.get_size(),pygame.SRCALPHA); ts.blit(txt,(0,0))
         ts.set_alpha(int(255*alpha_f)); screen.blit(ts,(x+22,y+11))
+
+    def draw_shop():
+        nonlocal shop_sell_rect, shop_speed_rect, shop_stamina_rect, shop_attack_rect, shop_hint_rect, shop_continue_rect
+        ov=pygame.Surface((WIN_W,WIN_H),pygame.SRCALPHA); ov.fill((0,0,0,185))
+        screen.blit(ov,(0,0))
+        b=int(math.sin(tick*0.08)*8)
+        title=FNT_BIG.render("BUY / SELL",True,C_YELLOW)
+        pending_value = sum(int(m.get("sell_value", PER_CATCH)) for m in members if m["caught"] and not m.get("sold"))
+        sub=FNT_HUD.render("Sell the trapped family, then buy upgrades.",True,C_BAR_FG)
+        coins=FNT_HUD.render(f"Coins: {currency}",True,(240,210,120))
+        screen.blit(title,(WIN_W//2-title.get_width()//2,WIN_H//2-120+b))
+        screen.blit(sub,(WIN_W//2-sub.get_width()//2,WIN_H//2-78+b))
+        screen.blit(coins,(WIN_W//2-coins.get_width()//2,WIN_H//2-46+b))
+
+        box_w = 360
+        box_h = 34
+        base_x = WIN_W//2 - box_w//2
+        start_y = WIN_H//2 + 20
+        gap = 8
+        shop_sell_rect = pygame.Rect(base_x, WIN_H//2 - 20, box_w, 34)
+        sell_fill = (78, 62, 42) if pending_value > 0 else (58, 52, 46)
+        sell_edge = (220, 180, 100) if pending_value > 0 else (140, 130, 120)
+        pygame.draw.rect(screen, sell_fill, shop_sell_rect, border_radius=8)
+        pygame.draw.rect(screen, sell_edge, shop_sell_rect, 1, border_radius=8)
+        sell_txt=FNT_SMALL.render(f"Sell trapped family  +{pending_value} coins",True,C_WHITE)
+        screen.blit(sell_txt,(shop_sell_rect.centerx-sell_txt.get_width()//2,shop_sell_rect.centery-sell_txt.get_height()//2))
+        shop_rows = [
+            ("speed", "Speed", "Faster walking/sprinting"),
+            ("stamina", "Stamina", "Bigger stamina bar"),
+            ("attack", "Attack", "More damage vs LF1"),
+            ("hint", "Hint", "Earlier hint arrows"),
+        ]
+        for idx, (key, label, desc) in enumerate(shop_rows):
+            rect = pygame.Rect(base_x, start_y + idx * (box_h + gap), box_w, box_h)
+            if key == "speed":
+                shop_speed_rect = rect
+            elif key == "stamina":
+                shop_stamina_rect = rect
+            elif key == "attack":
+                shop_attack_rect = rect
+            elif key == "hint":
+                shop_hint_rect = rect
+            level = int(upgrades.get(key, 0))
+            cost = shop_cost(key)
+            fill = (48, 62, 78) if currency >= cost else (58, 46, 46)
+            edge = (120, 170, 220) if currency >= cost else (170, 110, 110)
+            pygame.draw.rect(screen, fill, rect, border_radius=8)
+            pygame.draw.rect(screen, edge, rect, 1, border_radius=8)
+            txt=FNT_SMALL.render(f"{idx+1}. {label} +1  -  {cost} coins",True,C_WHITE)
+            sub_txt=FNT_SMALL.render(f"Lv {level}  |  {desc}",True,(190,200,220))
+            screen.blit(txt,(rect.x+12,rect.y+3))
+            screen.blit(sub_txt,(rect.x+12,rect.y+17))
+
+        cont_y = start_y + 4 * (box_h + gap) + 8
+        shop_continue_rect = pygame.Rect(base_x, cont_y, box_w, 40)
+        pygame.draw.rect(screen,(62,84,62),shop_continue_rect,border_radius=8)
+        pygame.draw.rect(screen,(140,190,140),shop_continue_rect,1,border_radius=8)
+        c_txt=FNT_MED.render("E = leave shop",True,C_WHITE)
+        screen.blit(c_txt,(shop_continue_rect.centerx-c_txt.get_width()//2,shop_continue_rect.centery-c_txt.get_height()//2))
+        tip=FNT_SMALL.render("Sell, then click a row or press 1-4 to buy.",True,(170,170,200))
+        screen.blit(tip,(WIN_W//2-tip.get_width()//2,shop_continue_rect.bottom+12))
 
     def draw_win():
         ov=pygame.Surface((WIN_W,WIN_H),pygame.SRCALPHA); ov.fill((0,0,0,175))
@@ -1054,11 +1426,48 @@ def run_game(player_name, player_char):
         dt=clock.tick(FPS)/1000.0
         tick+=1; rpc_timer+=dt
 
+        # ── online multiplayer sync ──
+        if online is not None:
+            for netmsg in online.poll():
+                typ = netmsg.get("type")
+                if typ == "player_joined":
+                    remote_players[netmsg["id"]] = {"name":netmsg.get("name","Player"), "character":netmsg.get("character",{}), "x":1.0, "y":1.0, "vx":1.0, "vy":1.0, "face":1}
+                elif typ == "player_left":
+                    remote_players.pop(netmsg.get("id"), None)
+                elif typ == "state":
+                    rid = netmsg.get("id")
+                    if rid and rid != getattr(online, "client_id", ""):
+                        rp=remote_players.setdefault(rid,{"name":"Player","character":{},"x":1.0,"y":1.0,"vx":1.0,"vy":1.0,"face":1})
+                        rp["x"]=float(netmsg.get("x",rp["x"])); rp["y"]=float(netmsg.get("y",rp["y"]))
+                        rp["vx"]=rp["x"]; rp["vy"]=rp["y"]; rp["face"]=int(netmsg.get("face",1))
+                elif typ == "catch":
+                    caught_ids = netmsg.get("caught",[]) or ([netmsg.get("member")] if netmsg.get("member") else [])
+                    for mid in caught_ids:
+                        for mm in members:
+                            if mm.get("id") == mid: mm["caught"] = True
+                    caught=sum(1 for mm in members if mm.get("caught"))
+                    progress=min(100,int(round(caught*100/TOTAL_MEMBERS)))
+                    if netmsg.get("stage"):
+                        campaign_stage=netmsg["stage"]
+                elif typ == "stage":
+                    campaign_stage=str(netmsg.get("stage",campaign_stage))
+                elif typ == "boss":
+                    if lf1 is not None:
+                        lf1_hp=int(netmsg.get("hp",lf1_hp))
+                        lf1["x"]=float(netmsg.get("x",lf1.get("x",0))); lf1["y"]=float(netmsg.get("y",lf1.get("y",0)))
+            if not online.connected and online.error:
+                stage_msg = "Multiplayer disconnected — continuing locally."
+                stage_msg_timer = 2.0
+                online = None
+
         # ── trigger pending cutscene outside of draw loop ──
         if pending_cutscene is not None:
             m=pending_cutscene; pending_cutscene=None
             play_capture_cutscene(player_name, player_char, m)
-            if progress>=100: win=True
+            if progress>=100 and campaign_stage == "family":
+                campaign_stage = "escape"
+                stage_msg = "Run for the front door!"
+                stage_msg_timer = 3.0
 
         for event in pygame.event.get():
             if event.type==pygame.QUIT:
@@ -1071,6 +1480,12 @@ def run_game(player_name, player_char):
             if event.type==pygame.VIDEORESIZE:
                 set_window_size(event.w, event.h)
             if event.type==pygame.KEYDOWN:
+                if event.key==pygame.K_ESCAPE and campaign_stage == "shop":
+                    campaign_stage = "travel"
+                    save_current_run("leave_shop")
+                    stage_msg = "Walk to the next house."
+                    stage_msg_timer = 1.2
+                    continue
                 if event.key==pygame.K_ESCAPE:
                     save_current_run("exit")
                     pygame.quit()
@@ -1078,7 +1493,45 @@ def run_game(player_name, player_char):
                         try: rpc.close()
                         except: pass
                     sys.exit()
-                if event.key==pygame.K_r and (win or lose): return True
+                if event.key==pygame.K_e:
+                    if campaign_stage=="escape" and math.hypot(px-exit_cell[0], py-exit_cell[1]) < 1.2:
+                        campaign_stage = "outside"
+                        px, py = exit_cell[0], 16.4
+                        vx, vy = px, py
+                        outside_timer = 0.0
+                        save_current_run("escape_exit")
+                        stage_msg = "You made it outside!"
+                        stage_msg_timer = 2.0
+                        continue
+                    if campaign_stage=="postboss" and math.hypot(px-shop_cell[0], py-shop_cell[1]) < 1.1:
+                        campaign_stage = "shop"
+                        save_current_run("enter_shop")
+                        stage_msg = "Welcome to the shop."
+                        stage_msg_timer = 1.8
+                    elif campaign_stage=="shop":
+                        campaign_stage = "travel"
+                        save_current_run("leave_shop")
+                        stage_msg = "Walk to the next house."
+                        stage_msg_timer = 1.2
+                    elif campaign_stage=="travel" and math.hypot(px-next_house_cell[0], py-next_house_cell[1]) < 1.2:
+                        start_new_house("next_house")
+                        stage_msg = f"House {house_index} loaded."
+                        stage_msg_timer = 1.2
+                if event.key==pygame.K_SPACE and campaign_stage=="boss" and not lose and campaign_stage!="shop":
+                    if lf1 is not None and lf1_hp > 0 and boss_hit_cooldown <= 0:
+                        if math.hypot(px-lf1["x"], py-lf1["y"]) < 1.35:
+                            lf1_hp = max(0, lf1_hp - attack_power)
+                            boss_hit_cooldown = 0.45
+                            stage_msg = f"Hit LF1 for {attack_power}!"
+                            stage_msg_timer = 1.2
+                            shake_x=random.randint(-3,3); shake_y=random.randint(-3,3); shake_timer=6
+                            if lf1_hp <= 0:
+                                campaign_stage = "postboss"
+                                save_current_run("boss_win")
+                                stage_msg = "LF1 is down. Walk to the shop."
+                                stage_msg_timer = 3.0
+                if event.key==pygame.K_r and lose:
+                    return True
             if event.type==pygame.MOUSEBUTTONDOWN:
                 game_pos = window_to_game_pos(event.pos)
                 if game_pos is not None:
@@ -1094,13 +1547,30 @@ def run_game(player_name, player_char):
                             try: rpc.close()
                             except: pass
                         sys.exit()
-                    if hud_defeat_rect.collidepoint(game_pos) and not win:
+                    if hud_defeat_rect.collidepoint(game_pos) and campaign_stage != "shop":
                         lose = True
                         loss_msg = "You chose to give up."
                         save_current_run("defeat")
+                    if campaign_stage == "shop":
+                        if shop_sell_rect.collidepoint(game_pos):
+                            sell_caught_family()
+                            continue
+                        if shop_speed_rect.collidepoint(game_pos):
+                            buy_upgrade("speed", "Speed", shop_cost("speed"))
+                        elif shop_stamina_rect.collidepoint(game_pos):
+                            buy_upgrade("stamina", "Stamina", shop_cost("stamina"))
+                        elif shop_attack_rect.collidepoint(game_pos):
+                            buy_upgrade("attack", "Attack", shop_cost("attack"))
+                        elif shop_hint_rect.collidepoint(game_pos):
+                            buy_upgrade("hint", "Hint", shop_cost("hint"))
+                        elif shop_continue_rect.collidepoint(game_pos):
+                            campaign_stage = "postboss"
+                            save_current_run("leave_shop")
+                            stage_msg = "Back outside."
+                            stage_msg_timer = 1.2
 
         spd_frac=0.0; leg_s=0.0; arm_s=0.0; bob=0
-        if not win and not lose:
+        if campaign_stage != "shop" and not lose:
             keys=pygame.key.get_pressed()
             dx,dy=0.0,0.0
             if keys[pygame.K_LEFT]  or keys[pygame.K_a]: dx-=1; move_dir_x=-1
@@ -1111,9 +1581,9 @@ def run_game(player_name, player_char):
             sprinting=(keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]) and moving and stamina>0
 
             if sprinting:
-                stamina=max(0,stamina-STAMINA_DRAIN); spd=SPRINT_SPEED
+                stamina=max(0,stamina-STAMINA_DRAIN); spd=sprint_speed
             else:
-                stamina=min(STAMINA_MAX,stamina+STAMINA_REGEN); spd=PLAYER_SPEED
+                stamina=min(stamina_cap,stamina+stamina_regen); spd=walk_speed
                 if stamina<10: spd*=0.7
 
             if moving:
@@ -1122,7 +1592,7 @@ def run_game(player_name, player_char):
                     dx /= length
                     dy /= length
             if moving:
-                spd_frac=spd/SPRINT_SPEED
+                spd_frac=spd/max(0.001,sprint_speed)
                 if can_move(px+dx*spd,py): px+=dx*spd
                 if can_move(px,py+dy*spd): py+=dy*spd
                 # more visible leg swing + body bob
@@ -1184,16 +1654,105 @@ def run_game(player_name, player_char):
                     if caught>=TOTAL_MEMBERS: progress=100
                     spawn_particles(m["x"],m["y"],m["col"])
                     shake_x=random.randint(-3,3); shake_y=random.randint(-3,3); shake_timer=8
-                    print(f"[GAME] {m['name']} caught! {caught}/{TOTAL_MEMBERS} {progress}%")
+                    print(f"[GAME] {m['name']} trapped! {caught}/{TOTAL_MEMBERS} {progress}%")
                     update_rpc(player_name,caught,progress,start_time)
+                    if online is not None:
+                        online.send({"type":"catch","member":m["id"],"caught":[m["id"]],"stage":campaign_stage})
                     save_current_run("auto")
                     pending_cutscene=m
-                    popup_msg=f"{m['name']} has been trapped!"
+                    popup_msg=f"{m['name']} has been trapped. Sell them later."
                     popup_timer=3.0
                     break
 
+            if caught >= TOTAL_MEMBERS and campaign_stage == "family":
+                campaign_stage = "escape"
+                stage_msg = "Run for the front door!"
+                stage_msg_timer = 3.0
+                save_current_run("family_clear")
+
             if popup_timer>0: popup_timer-=dt
             if save_status_timer>0: save_status_timer=max(0.0,save_status_timer-dt)
+
+            if campaign_stage == "outside":
+                outside_timer += dt
+                if outside_timer >= 1.1:
+                    campaign_stage = "boss"
+                    spawn_lf1()
+                    stage_msg = "LF1 is coming!"
+                    stage_msg_timer = 2.0
+
+            elif campaign_stage == "escape":
+                ex_c, ex_r = exit_cell
+                if math.hypot(px - ex_c, py - ex_r) < 1.2:
+                    stage_msg = "Press E to open the door."
+                    stage_msg_timer = 0.4
+
+            elif campaign_stage == "boss":
+                if lf1 is None:
+                    spawn_lf1()
+                if lf1 is not None and lf1_hp > 0:
+                    boss_hit_cooldown = max(0.0, boss_hit_cooldown - dt)
+                    player_hurt_cooldown = max(0.0, player_hurt_cooldown - dt)
+                    lf1_speed = 0.085 + attack_level * 0.004
+                    lf1_ang = math.atan2(py - lf1["y"], px - lf1["x"])
+                    step_x = math.cos(lf1_ang) * lf1_speed
+                    step_y = math.sin(lf1_ang) * lf1_speed
+                    moved = False
+                    if can_move(lf1["x"] + step_x, lf1["y"]):
+                        lf1["x"] += step_x
+                        moved = True
+                    if can_move(lf1["x"], lf1["y"] + step_y):
+                        lf1["y"] += step_y
+                        moved = True
+                    if not moved:
+                        if can_move(lf1["x"] + step_x, lf1["y"] + step_y):
+                            lf1["x"] += step_x
+                            lf1["y"] += step_y
+                    lf1["vis_x"] = lerp(lf1["vis_x"], lf1["x"], 0.18)
+                    lf1["vis_y"] = lerp(lf1["vis_y"], lf1["y"], 0.18)
+                    if math.hypot(px-lf1["x"], py-lf1["y"]) < 0.95 and player_hurt_cooldown <= 0:
+                        player_hp -= 1
+                        player_hurt_cooldown = 1.15
+                        shake_x=random.randint(-4,4); shake_y=random.randint(-4,4); shake_timer=10
+                        stage_msg = "LF1 hit you!"
+                        stage_msg_timer = 1.1
+                        if player_hp <= 0:
+                            lose = True
+                            loss_msg = "LF1 caught you."
+                            save_current_run("boss_lose")
+                if lf1_hp <= 0 and campaign_stage == "boss":
+                    campaign_stage = "postboss"
+                    save_current_run("boss_win")
+                    stage_msg = "LF1 is down. Walk to the shop."
+                    stage_msg_timer = 3.0
+
+            if stage_msg_timer>0: stage_msg_timer=max(0.0,stage_msg_timer-dt)
+            if campaign_stage == "postboss" and stage_msg_timer <= 0:
+                if math.hypot(px - shop_cell[0], py - shop_cell[1]) < 1.1:
+                    stage_msg = "Press E to open the shop."
+                else:
+                    stage_msg = "Walk to the shop."
+                stage_msg_timer = 0.45
+            elif campaign_stage == "travel" and stage_msg_timer <= 0:
+                if math.hypot(px - next_house_cell[0], py - next_house_cell[1]) < 1.1:
+                    stage_msg = "Press E to start the next house."
+                else:
+                    stage_msg = "Walk to the next house."
+                stage_msg_timer = 0.45
+
+        if online is not None:
+            net_send_timer += dt
+            if net_send_timer >= 0.05:
+                online.send({"type":"state","x":px,"y":py,"stage":campaign_stage,"moving":bool(spd_frac>0),"face":move_dir_x})
+                if campaign_stage != net_stage_sent:
+                    online.send({"type":"stage","stage":campaign_stage})
+                    net_stage_sent = campaign_stage
+                net_send_timer = 0.0
+
+        autosave_timer += dt
+        if autosave_timer >= 30.0:
+            save_current_run("autosave")
+            autosave_timer = 0.0
 
         if rpc_timer>=15:
             update_rpc(player_name,caught,progress,start_time); rpc_timer=0
@@ -1221,6 +1780,17 @@ def run_game(player_name, player_char):
                 lbl=FNT_SMALL.render(m["name"],True,m["col"])
                 screen.blit(lbl,(mpx-lbl.get_width()//2,mpy-38))
 
+        # remote online players
+        for rid, rp in list(remote_players.items()):
+            rvx=lerp(rp.get("vx",rp.get("x",1.0)),rp.get("x",1.0),0.28)
+            rvy=lerp(rp.get("vy",rp.get("y",1.0)),rp.get("y",1.0),0.28)
+            rp["vx"],rp["vy"]=rvx,rvy
+            rc=rp.get("character") or PLAYER_CHARS[0]
+            rpx=int(rvx*TILE+TILE//2+ox); rpy=int(rvy*TILE+TILE//2+64+oy)
+            draw_person(screen,rpx,rpy,rc,size=16,face_dir=rp.get("face",1),leg_swing=math.sin(tick*0.5)*0.25,arm_swing=math.sin(tick*0.5+math.pi)*0.2,is_female=rc.get("gender")=="f")
+            rlbl=FNT_SMALL.render(rp.get("name","Player"),True,(120,210,255))
+            screen.blit(rlbl,(rpx-rlbl.get_width()//2,rpy-44))
+
         # player with bob and equipment
         ppx=int(vx*TILE+TILE//2+ox)
         ppy=int(vy*TILE+TILE//2+64+oy)
@@ -1242,6 +1812,19 @@ def run_game(player_name, player_char):
         pnl=FNT_SMALL.render(player_name,True,C_YELLOW)
         screen.blit(pnl,(ppx-pnl.get_width()//2,ppy-44))
 
+        if campaign_stage == "boss" and lf1 is not None and lf1_hp > 0:
+            lpx=int(lf1["vis_x"]*TILE+TILE//2+ox)
+            lpy=int(lf1["vis_y"]*TILE+TILE//2+64+oy)
+            lf1_char={
+                "body":(205,145,135),
+                "hair":(40,24,18),
+                "shirt":(132,58,58),
+                "pants":(52,48,56),
+            }
+            draw_person(screen,lpx,lpy,lf1_char,size=18,face_dir=1,leg_swing=math.sin(tick*0.35)*0.4,arm_swing=math.sin(tick*0.35+math.pi)*0.3,is_female=False)
+            lbl=FNT_SMALL.render("LF1",True,(255,150,150))
+            screen.blit(lbl,(lpx-lbl.get_width()//2,lpy-48))
+
         # particles
         alive=[]
         for p in particles:
@@ -1254,18 +1837,26 @@ def run_game(player_name, player_char):
                 alive.append(p)
         particles[:]=alive
 
-        if not lose:
+        if campaign_stage != "shop" and not lose:
             build_fog(vx,vy)
             screen.blit(fog_surf,(0,64))
+        draw_objective_path(ox, oy)
         draw_hud(stamina)
-        if not win and not lose:
+        draw_stage_banner()
+        if campaign_stage in ("family", "escape", "boss", "postboss") and not lose:
             draw_final_hint()
         if popup_msg and popup_timer>0:
             draw_popup(popup_msg,min(1.0,popup_timer/0.5))
-        if win:
-            draw_win()
+        if campaign_stage == "shop":
+            draw_shop()
         elif lose:
             draw_lose()
+        if online is not None:
+            room_badge = FNT_SMALL.render(f"ONLINE ROOM: {online.room}  |  SHARE CODE", True, C_YELLOW)
+            badge_bg = pygame.Surface((room_badge.get_width()+20, room_badge.get_height()+12), pygame.SRCALPHA)
+            badge_bg.fill((10, 10, 24, 205))
+            screen.blit(badge_bg, (10, 70))
+            screen.blit(room_badge, (20, 76))
         present()
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1274,7 +1865,10 @@ def run_game(player_name, player_char):
 while True:
     name  = name_entry_screen()
     char  = char_select_screen(name)
-    again = run_game(name, char)
+    online = multiplayer_lobby_screen(name, char)
+    again = run_game(name, char, online)
+    if online is not None:
+        online.close()
     if not again: break
 
 pygame.quit()
