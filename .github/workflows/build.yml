@@ -76,8 +76,10 @@ jobs:
             ~/.buildozer
             .buildozer
           key: buildozer-${{ runner.os }}-${{ hashFiles('buildozer.spec', 'android/recipes/**') }}
-      - name: Build the APK
+      - name: Build the APK (64-bit phones)
         run: yes | buildozer android debug
+      - name: Build the APK (older 32-bit phones)
+        run: yes | APP_ANDROID_ARCHS=armeabi-v7a buildozer android debug
       - uses: actions/upload-artifact@v4
         with:
           name: TrapLF1-Android

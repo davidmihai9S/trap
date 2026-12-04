@@ -11,8 +11,10 @@ Android**, then **Artifacts** at the bottom of the run):
 
 * **TrapLF1-Windows**: unzip it and run `trap_legofan_family/trap_legofan_family.exe`.
   Keep the whole folder together.
-* **TrapLF1-Android**: an `.apk`. Copy it to the phone, open it and allow
-  "install unknown apps" when Android asks. Android 7.0 or newer.
+* **TrapLF1-Android**: two `.apk` files. Almost every phone needs the
+  `arm64-v8a` one; the `armeabi-v7a` one is for old 32-bit phones. Copy it to the
+  phone, open it and allow "install unknown apps" when Android asks. Android 7.0 or
+  newer.
 
 Pushing a tag such as `v2.1.0` also attaches both files to a GitHub release.
 
@@ -64,6 +66,8 @@ sudo apt-get install -y autoconf automake libtool libltdl-dev pkg-config cmake z
 python3 -m pip install buildozer==1.6.0 cython==0.29.37 setuptools
 buildozer android debug        # the APK appears in bin/
 ```
+
+For old 32-bit phones run `APP_ANDROID_ARCHS=armeabi-v7a buildozer android debug` as well.
 
 The first build downloads the Android SDK/NDK and compiles Python, SDL2 and pygame,
 which takes a while; later builds are quick. `buildozer.spec` has the settings,

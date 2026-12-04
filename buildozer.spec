@@ -22,7 +22,10 @@ fullscreen = 1
 android.permissions = INTERNET, ACCESS_NETWORK_STATE
 android.api = 35
 android.minapi = 24
-android.archs = arm64-v8a, armeabi-v7a
+# 64-bit phones (nearly all current ones). For older 32-bit phones build a second
+# APK with:  APP_ANDROID_ARCHS=armeabi-v7a buildozer android debug
+# (python-for-android cannot build both in one go with this setup.)
+android.archs = arm64-v8a
 android.accept_sdk_license = True
 android.allow_backup = True
 # Keep the screen on while playing.
