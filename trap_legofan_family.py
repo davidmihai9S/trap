@@ -29,7 +29,7 @@ from p2p_client import (
     online_available, SDK_ERROR, ROOM_CODE_LEN,
 )
 
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 
 # ── Discord RPC ───────────────────────────────────────────────────────────────
 DISCORD_APP_ID = "1490446446208483471"
