@@ -1,30 +1,65 @@
-# Trap LEGO FAN — Online P2P multiplayer
+# Trap LEGO FAN 1's Family — online co-op
 
-## How to connect
+Two players hunt the family in the **same house**, escape together, fight LF1
+together, and move on to the next house together.
 
-1. Start the game and choose **Online Multiplayer**.
-2. The host presses **H**. The game creates a six-character room code and copies it to the clipboard.
-3. Send that short code to the other player.
-4. The other player presses **J**, enters the code, and waits for the connection.
-5. Once connected, both players enter the game. No manual WebRTC offer/answer codes are needed.
+## How to play online
 
-## Networking
+1. Both players start the game and pick a name and character (remembered next time).
+2. One player chooses **HOST ONLINE GAME**. A six-character room code appears and is
+   copied to the clipboard.
+3. Send that code to your friend. They choose **JOIN ONLINE GAME** and type (or
+   CTRL+V) the code.
+4. The game starts for both as soon as you're connected. The host can also press
+   **ENTER** to start right away; the friend can join the running game later with the
+   same code (it stays in the bottom-left corner of the host's screen).
 
-Metered Realtime is used for room discovery and WebRTC signalling. Gameplay state is sent over a direct WebRTC data channel when possible. The service is not a game-state server, although WebRTC may use TURN relay traffic on networks where a direct connection is impossible.
+What is shared and what is yours:
 
-The publishable Metered key is embedded in `p2p_client.py`. In the Metered dashboard, configure its channel access to `trap-game-*` and enable `subscribe`, `publish`, `presence`, and `send`. The `send` permission is required for WebRTC negotiation. Keep the key publishable (`pk_live_`); never put an `sk_secret_` key in the game.
+| Shared by both players | Your own |
+|---|---|
+| The family (positions, who is trapped) | Your position, HP and stamina |
+| The stage (hunt → escape → boss → shop → next house) | Your coins and upgrades (saved on your PC) |
+| LF1 and his HP | The shop: each player sells the team's catch for themselves |
+| Vision: you can see around your friend too | |
 
-## Install dependencies (Python 3.12 recommended on Windows)
+If LF1 knocks you **down**, your friend has to finish him; you get back up when he's
+beaten. If both players are down, the run is lost and either player can press **R**
+for a new run. If your friend leaves, you keep playing solo.
+
+The bottom-left badge shows the connection: **Direct** (peer-to-peer WebRTC) or
+**Relay** (through Metered, used while the direct link is being set up, or when a
+firewall blocks it) plus the ping.
+
+## How it works
+
+* **Metered Realtime** is used to find each other (room code → channel
+  `trap-game-<code>`), for the handshake, and as a relay fallback.
+* Game traffic goes over a **direct WebRTC data channel** whenever it can be opened.
+* The **host is the authority**: it runs the family AI, catches, LF1, and stage
+  changes and sends a small snapshot ~15 times a second. The guest sends its position
+  and requests (catch, attack, open door, next house, restart) that the host checks.
+* Two players max; a third person using the code gets "room full". Both players need
+  the same game version (it is checked during the handshake).
+
+The publishable Metered key is embedded in `p2p_client.py`. In the Metered dashboard,
+allow its channel access for `trap-game-*` with `subscribe`, `publish`, `presence`
+and `send` (`send` is required for the handshake and WebRTC negotiation). Keep the key
+publishable (`pk_live_`); never put an `sk_secret_` key in the game.
+
+## Install and run (Python 3.12 recommended on Windows)
 
 ```powershell
 py -3.12 -m pip install -r requirements.txt
+py -3.12 trap_legofan_family.py
 ```
 
 ## Build a Windows EXE
 
 ```powershell
 py -3.12 -m pip install pyinstaller
-py -3.12 -m PyInstaller --onedir --windowed trap_legofan_family.py
+py -3.12 -m PyInstaller trap_legofan_family.spec
 ```
 
-The build appears under `dist/trap_legofan_family/`.
+The build appears in `dist/trap_legofan_family/` — share the whole folder (zip it),
+not just the `.exe`, because the WebRTC libraries live next to it.
