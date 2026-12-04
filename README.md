@@ -23,7 +23,7 @@ Pushing a tag such as `v2.1.0` also attaches both files to a GitHub release.
 | | PC | Phone / tablet |
 |---|---|---|
 | Move | WASD / arrow keys | drag anywhere on the left half of the screen |
-| Sprint | hold SHIFT | push the stick to the edge of its ring |
+| Sprint | hold SHIFT | hold the RUN button |
 | Open door / shop / next house | E | the round button that appears (OPEN, SHOP, NEXT) |
 | Hit LF1 | SPACE | the round HIT button |
 | Pause / menu | ESC | the MENU button, or Android's Back |

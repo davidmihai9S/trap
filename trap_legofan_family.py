@@ -365,38 +365,127 @@ def fit_rect(src_w, src_h, dst_w, dst_h):
 
 pygame.init()
 pygame.key.set_repeat(350, 35)
-if IS_ANDROID:
-    window = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)   # whole screen, landscape
-else:
-    _init_info = pygame.display.Info()
-    _win_w, _win_h = clamp_window_size(min(WIN_W, _init_info.current_w - 80), min(WIN_H, _init_info.current_h - 120))
-    window = pygame.display.set_mode((_win_w, _win_h), pygame.RESIZABLE)
-screen = pygame.Surface((WIN_W, WIN_H)).convert()
-pygame.display.set_caption(f"Trap LEGO FAN 1's Family v{APP_VERSION}")
+TITLE = f"Trap LEGO FAN 1's Family v{APP_VERSION}"
+
+class SoftDisplay:
+    """pygame display window; the game picture is scaled on the CPU."""
+    gpu = False
+
+    def __init__(self, size, flags):
+        self.flags = flags
+        self.surf = pygame.display.set_mode(size, flags)
+        pygame.display.set_caption(TITLE)
+
+    def get_size(self):
+        return self.surf.get_size()
+
+    def blit(self, surf, pos):
+        self.surf.blit(surf, pos)
+
+    def resize(self, w, h):
+        if self.flags & pygame.RESIZABLE:
+            self.surf = pygame.display.set_mode(clamp_window_size(w, h), self.flags)
+        else:
+            self.refresh()
+
+    def refresh(self):
+        self.surf = pygame.display.get_surface() or self.surf
+
+    def present(self, picture, overlay=None):
+        win = self.surf
+        ww, wh = win.get_size()
+        rw, rh, ox, oy = fit_rect(WIN_W, WIN_H, ww, wh)
+        win.fill((0, 0, 0))
+        if (rw, rh) == (WIN_W, WIN_H):
+            win.blit(picture, (ox, oy))
+        elif IS_ANDROID:  # plain scaling is much cheaper on a phone CPU
+            pygame.transform.scale(picture, (rw, rh), win.subsurface((ox, oy, rw, rh)))
+        else:
+            win.blit(pygame.transform.smoothscale(picture, (rw, rh)), (ox, oy))
+        if overlay is not None:
+            overlay(self)
+        pygame.display.flip()
+
+class GPUDisplay:
+    """Fullscreen window drawn with SDL's renderer (phones): the game picture is
+    uploaded as one texture each frame and the GPU scales it to the screen,
+    instead of the CPU scaling and copying a whole screen-sized image."""
+    gpu = True
+
+    def __init__(self):
+        from pygame._sdl2.video import Window, Renderer, Texture
+        os.environ.setdefault("SDL_RENDER_SCALE_QUALITY", "1")   # smooth scaling
+        self._Texture = Texture
+        sizes = pygame.display.get_desktop_sizes()
+        self.win = Window(TITLE, size=sizes[0] if sizes else (WIN_W, WIN_H), fullscreen_desktop=True)
+        self.ren = Renderer(self.win)
+        self.tex = None
+        self.cache = {}   # id(surface) -> (surface, texture) for overlay pieces
+
+    def get_size(self):
+        return tuple(self.win.size)
+
+    def resize(self, w, h):
+        pass
+
+    def refresh(self):
+        # After the app comes back (or the GPU context was reset) textures may be gone.
+        self.tex = None
+        self.cache.clear()
+
+    def blit(self, surf, pos):
+        entry = self.cache.get(id(surf))
+        if entry is None or entry[0] is not surf:
+            if len(self.cache) > 200:
+                self.cache.clear()
+            entry = self.cache[id(surf)] = (surf, self._Texture.from_surface(self.ren, surf))
+        w, h = surf.get_size()
+        entry[1].draw(dstrect=(int(pos[0]), int(pos[1]), w, h))
+
+    def present(self, picture, overlay=None):
+        if self.tex is None:   # same pixel format as the picture: uploads are plain copies
+            self.tex = self._Texture.from_surface(self.ren, picture)
+        else:
+            self.tex.update(picture)
+        ww, wh = self.get_size()
+        rw, rh, ox, oy = fit_rect(WIN_W, WIN_H, ww, wh)
+        self.ren.draw_color = (0, 0, 0, 255)
+        self.ren.clear()
+        self.tex.draw(dstrect=(ox, oy, rw, rh))
+        if overlay is not None:
+            overlay(self)
+        self.ren.present()
+
+def _open_display():
+    use_gpu = os.environ.get("TRAP_GPU", "1" if IS_ANDROID else "0") == "1"
+    if use_gpu:
+        try:
+            return GPUDisplay()
+        except Exception as e:
+            print(f"[DISPLAY] GPU drawing unavailable ({e}); using the CPU.")
+    if IS_ANDROID:
+        return SoftDisplay((0, 0), pygame.FULLSCREEN)
+    info = pygame.display.Info()
+    size = clamp_window_size(min(WIN_W, info.current_w - 80), min(WIN_H, info.current_h - 120))
+    return SoftDisplay(size, pygame.RESIZABLE)
+
+window = _open_display()
+
+def new_surface(size):
+    """Opaque 32-bit surface in the display's format where there is one."""
+    surf = pygame.Surface(size, 0, 32)
+    return surf.convert() if pygame.display.get_surface() is not None else surf
+
+screen = new_surface((WIN_W, WIN_H))
 clock  = pygame.time.Clock()
 
 def present(overlay=None):
-    """Scale the game surface into the window (letterboxed) and show it.
+    """Show the game picture scaled into the window (letterboxed).
     ``overlay(window)`` draws on top in window pixels (the touch controls)."""
-    ww, wh = window.get_size()
-    rw, rh, ox, oy = fit_rect(WIN_W, WIN_H, ww, wh)
-    window.fill((0, 0, 0))
-    if (rw, rh) == (WIN_W, WIN_H):
-        window.blit(screen, (ox, oy))
-    elif IS_ANDROID:  # plain scaling is much cheaper on a phone CPU
-        pygame.transform.scale(screen, (rw, rh), window.subsurface((ox, oy, rw, rh)))
-    else:
-        window.blit(pygame.transform.smoothscale(screen, (rw, rh)), (ox, oy))
-    if overlay is not None:
-        overlay(window)
-    pygame.display.flip()
+    window.present(screen, overlay)
 
 def set_window_size(w, h):
-    global window
-    if IS_ANDROID:  # fullscreen: just pick up the (possibly new) display surface
-        window = pygame.display.get_surface() or window
-        return
-    window = pygame.display.set_mode(clamp_window_size(w, h), pygame.RESIZABLE)
+    window.resize(w, h)
 
 def game_rect_to_window(rect):
     ww, wh = window.get_size()
@@ -477,10 +566,10 @@ def _circle(radius, rgba, width=0):
     return surf
 
 class TouchControls:
-    """Floating joystick (left half of the screen) and round action buttons
-    (bottom right), in window pixels so they can sit in the black side bars."""
+    """Floating joystick (left half of the screen), a RUN button to hold and a
+    context action button (bottom right), in window pixels so they can sit in
+    the black side bars."""
     STICK_DEADZONE = 0.18
-    SPRINT_AT = 0.97    # pushing the knob to the edge of the ring sprints
 
     def __init__(self):
         self.enabled = BIG_UI   # switched on by the first touch on any device
@@ -493,22 +582,26 @@ class TouchControls:
         self.stick_id = None
         self.base = self.knob = None
         self.vec = (0.0, 0.0)
-        self.sprint = False
         self.held = {}          # finger id -> button name
+
+    @property
+    def sprint(self):
+        return "run" in self.held.values()
 
     def _unit(self):
         ww, wh = window.get_size()
         return ww, wh, max(40.0, min(wh, ww * 0.6) / 10.0)
 
     def set_buttons(self, items):
-        """items: [(name, label)] shown this frame, the first one in the corner."""
+        """items: [(name, label)] shown this frame. RUN always sits in the corner,
+        the action button (HIT / OPEN / SHOP / NEXT) to its left."""
         ww, wh, u = self._unit()
         out = []
-        for i, (name, label) in enumerate(items[:2]):
-            r = int(u * (1.05 if i == 0 else 0.85))
-            cx = int(ww - u * 1.55)
-            cy = int(wh - u * 1.6) if i == 0 else int(wh - u * 4.15)
-            out.append((name, label, cx, cy, r))
+        for name, label in items:
+            if name == "run":
+                out.append((name, label, int(ww - u * 1.5), int(wh - u * 1.5), int(u * 0.95)))
+            else:
+                out.append((name, label, int(ww - u * 3.95), int(wh - u * 1.35), int(u * 1.0)))
         self.buttons = out
 
     def handle(self, e):
@@ -527,7 +620,7 @@ class TouchControls:
                 self.stick_id = fid
                 self.base = [x, y]
                 self.knob = (x, y)
-                self.vec = (0.0, 0.0); self.sprint = False
+                self.vec = (0.0, 0.0)
         elif e.type == pygame.FINGERMOTION and fid == self.stick_id and self.base is not None:
             R = u * 1.25
             dx, dy = x - self.base[0], y - self.base[1]
@@ -537,15 +630,13 @@ class TouchControls:
                 self.base[0] += dx * k; self.base[1] += dy * k
                 dx, dy, d = x - self.base[0], y - self.base[1], R
             self.knob = (x, y)
-            m = d / R
-            self.vec = (dx / R, dy / R) if m >= self.STICK_DEADZONE else (0.0, 0.0)
-            self.sprint = m >= self.SPRINT_AT
+            self.vec = (dx / R, dy / R) if d / R >= self.STICK_DEADZONE else (0.0, 0.0)
         elif e.type == pygame.FINGERUP:
             self.held.pop(fid, None)
             if fid == self.stick_id:
                 self.stick_id = None
                 self.base = self.knob = None
-                self.vec = (0.0, 0.0); self.sprint = False
+                self.vec = (0.0, 0.0)
         return []
 
     def draw(self, surf):
@@ -561,8 +652,7 @@ class TouchControls:
             surf.blit(_circle(R, (255, 255, 255, 110), 3), (bx - R - 1, by - R - 1))
             kr = int(u * 0.55)
             kx, ky = int(self.knob[0]), int(self.knob[1])
-            col = (255, 210, 40, 170) if self.sprint else (255, 255, 255, 150)
-            surf.blit(_circle(kr, col), (kx - kr - 1, ky - kr - 1))
+            surf.blit(_circle(kr, (255, 255, 255, 150)), (kx - kr - 1, ky - kr - 1))
         else:  # resting hint where a left thumb usually is
             bx, by = int(u * 2.0), int(wh - u * 2.0)
             surf.blit(_circle(R, (255, 255, 255, 60), 2), (bx - R - 1, by - R - 1))
@@ -570,7 +660,7 @@ class TouchControls:
             surf.blit(t, (bx - t.get_width() // 2, by - t.get_height() // 2))
         for name, label, cx, cy, r in self.buttons:
             down = name in self.held.values()
-            fill = (255, 210, 40, 120) if down else ((200, 70, 70, 95) if name == "attack" else (70, 120, 200, 95))
+            fill = (255, 210, 40, 120) if down else {"attack": (200, 70, 70, 95), "run": (70, 160, 90, 95)}.get(name, (70, 120, 200, 95))
             surf.blit(_circle(r, fill), (cx - r - 1, cy - r - 1))
             surf.blit(_circle(r, (255, 255, 255, 170), 3), (cx - r - 1, cy - r - 1))
             t = text(self.font, label, C_WHITE)
@@ -585,7 +675,7 @@ def get_events():
     """pygame.event.get() plus platform glue: the Android Back button acts as ESC,
     a touch switches on the on-screen controls, and the display surface is picked
     up again when the app returns to the foreground."""
-    global _textinput_seen, window
+    global _textinput_seen
     out = []
     for e in pygame.event.get():
         if e.type in (pygame.KEYDOWN, pygame.KEYUP) and e.key == pygame.K_AC_BACK:
@@ -596,8 +686,8 @@ def get_events():
             TOUCH.enabled = True
         elif e.type == pygame.TEXTINPUT:
             _textinput_seen = True
-        elif e.type == pygame.APP_DIDENTERFOREGROUND and IS_ANDROID:
-            window = pygame.display.get_surface() or window
+        elif e.type in (pygame.APP_DIDENTERFOREGROUND, pygame.RENDER_DEVICE_RESET, pygame.RENDER_TARGETS_RESET):
+            window.refresh()
         out.append(e)
     return out
 
@@ -673,20 +763,42 @@ def _make_fog_hole(r, fade_start=0.60):
 
 FOG_HOLE = _make_fog_hole(FOG_RADIUS)
 fog_surf = pygame.Surface((WIN_W, WIN_H - HUD_H), pygame.SRCALPHA)
+FOG_AREA = pygame.Rect(0, HUD_H, WIN_W, WIN_H - HUD_H)
 
-def build_fog(viewers):
-    fog_surf.fill((0, 0, 0, 255))
-    half = FOG_HOLE.get_width() // 2
-    for gx, gy in viewers:
-        cx = int(gx * TILE + TILE // 2); cy = int(gy * TILE + TILE // 2)
-        fog_surf.blit(FOG_HOLE, (cx - half, cy - half), special_flags=pygame.BLEND_RGBA_MIN)
+def draw_fog(viewers):
+    """Darken the map except for a soft light around each viewer. Outside the box
+    around the lights the fog is solid black, so only that box is alpha-blended
+    (blending the whole map every frame is slow on phones)."""
+    size = FOG_HOLE.get_width(); half = size // 2
+    holes = [pygame.Rect(int(gx * TILE + TILE // 2) - half, int(gy * TILE + TILE // 2) + HUD_H - half, size, size)
+             for gx, gy in viewers]
+    box = holes[0].unionall(holes[1:]).clip(FOG_AREA)
+    a = FOG_AREA
+    if box.w <= 0 or box.h <= 0:
+        screen.fill((0, 0, 0), a)
+        return
+    for r in (pygame.Rect(a.x, a.y, a.w, box.y - a.y), pygame.Rect(a.x, box.bottom, a.w, a.bottom - box.bottom),
+              pygame.Rect(a.x, box.y, box.x - a.x, box.h), pygame.Rect(box.right, box.y, a.right - box.right, box.h)):
+        if r.w > 0 and r.h > 0:
+            screen.fill((0, 0, 0), r)
+    old_clip = screen.get_clip()
+    screen.set_clip(box)
+    if len(holes) == 1:
+        screen.blit(FOG_HOLE, holes[0].topleft)   # its corners are solid black
+    else:  # overlapping lights: combine them (darkest wins) before blending
+        patch = fog_surf.subsurface((0, 0, box.w, box.h))
+        patch.fill((0, 0, 0, 255))
+        for h in holes:
+            patch.blit(FOG_HOLE, (h.x - box.x, h.y - box.y), special_flags=pygame.BLEND_RGBA_MIN)
+        screen.blit(patch, box.topleft)
+    screen.set_clip(old_clip)
 
 # ── Static map backgrounds (drawn once, blitted every frame) ──────────────────
 def _grid_line(col, k=0.8):
     return tuple(int(c * k) for c in col)
 
 def _render_house_bg():
-    surf = pygame.Surface((WIN_W, WIN_H - HUD_H)).convert()
+    surf = new_surface((WIN_W, WIN_H - HUD_H))
     for r in range(ROWS):
         for c in range(COLS):
             x, y = c * TILE, r * TILE
@@ -726,7 +838,7 @@ def _render_house_bg():
     return surf
 
 def _render_yard_bg():
-    surf = pygame.Surface((WIN_W, WIN_H - HUD_H)).convert()
+    surf = new_surface((WIN_W, WIN_H - HUD_H))
     for r in range(ROWS):
         for c in range(COLS):
             x, y = c * TILE, r * TILE
@@ -756,7 +868,7 @@ HOUSE_BG = _render_house_bg()
 YARD_BG = _render_yard_bg()
 
 def _render_menu_bg(alpha=185):
-    surf = pygame.Surface((WIN_W, WIN_H)).convert()
+    surf = new_surface((WIN_W, WIN_H))
     surf.fill(C_BG)
     for r in range(ROWS):
         for c in range(COLS):
@@ -785,30 +897,51 @@ def update_rpc(player_name, house, caught, progress, start_ts, partner=None):
 # ═════════════════════════════════════════════════════════════════════════════
 #  SHARED DRAWING HELPERS
 # ═════════════════════════════════════════════════════════════════════════════
+_person_cache = {}
+_shadow_cache = {}
+
 def draw_person(surf, px, py, char, size=14, bob=0, face_dir=1,
                 leg_swing=0, arm_swing=0, is_female=False, alpha=255):
-    """Draw a detailed character at pixel position (px,py)."""
+    """Draw a detailed character at pixel position (px,py). Each pose is drawn
+    once and then reused, since redrawing every character from shapes each
+    frame is slow on phones."""
     py += bob
     skin  = safe_rgb(char.get("body"), (240, 200, 170))
     hair  = safe_rgb(char.get("hair"), (60, 40, 20))
     shirt = safe_rgb(char.get("shirt"), (80, 120, 180))
     pants = safe_rgb(char.get("pants"), (40, 40, 60))
+    leg = int(math.sin(leg_swing)*size*0.5)
+    arm = int(math.sin(arm_swing)*size*0.4)
+    alpha = int(clamp(alpha))
 
+    sh = _shadow_cache.get(size)
+    if sh is None:
+        sh = _shadow_cache[size] = pygame.Surface((size*4, size//2+4), pygame.SRCALPHA)
+        pygame.draw.ellipse(sh, (0,0,0,70), sh.get_rect())
+    surf.blit(sh, (px-size*2, py+size+2))
+
+    key = (skin, hair, shirt, pants, size, face_dir, leg, arm, bool(is_female), alpha)
+    sprite = _person_cache.get(key)
+    if sprite is None:
+        if len(_person_cache) > 1500:
+            _person_cache.clear()
+        tmp = _render_person(size, skin, hair, shirt, pants, face_dir, leg, arm, is_female, alpha)
+        r = tmp.get_bounding_rect()
+        sprite = _person_cache[key] = (tmp.subsurface(r).copy(), r.x, r.y)
+    img, ox, oy = sprite
+    surf.blit(img, (px - size*3 + ox, py - size*3 + oy))
+
+def _render_person(size, skin, hair, shirt, pants, face_dir, leg, arm, is_female, alpha):
     def col_a(c):
         rgb = safe_rgb(c, C_WHITE)
-        return (*rgb, clamp(alpha)) if alpha < 255 else rgb
+        return (*rgb, alpha) if alpha < 255 else rgb
 
     tmp = pygame.Surface((size*6, size*6), pygame.SRCALPHA)
     cx = size*3; cy = size*3
 
-    # shadow
-    sh = pygame.Surface((size*4, size//2+4), pygame.SRCALPHA)
-    pygame.draw.ellipse(sh, (0,0,0,70), sh.get_rect())
-    surf.blit(sh, (px-size*2, py+size+2))
-
     # legs
-    lleg_y = cy + size + int(math.sin(leg_swing)*size*0.5)
-    rleg_y = cy + size - int(math.sin(leg_swing)*size*0.5)
+    lleg_y = cy + size + leg
+    rleg_y = cy + size - leg
     pygame.draw.line(tmp, col_a(pants), (cx-4, cy+size//2), (cx-5, lleg_y+size//2), 5)
     pygame.draw.line(tmp, col_a(pants), (cx+4, cy+size//2), (cx+5, rleg_y+size//2), 5)
     # shoes
@@ -825,8 +958,8 @@ def draw_person(surf, px, py, char, size=14, bob=0, face_dir=1,
             (cx-size//2, cy-size//3, size, size), border_radius=3)
 
     # arms
-    la_y = cy - size//4 + int(math.sin(arm_swing)*size*0.4)
-    ra_y = cy - size//4 - int(math.sin(arm_swing)*size*0.4)
+    la_y = cy - size//4 + arm
+    ra_y = cy - size//4 - arm
     pygame.draw.line(tmp, col_a(shirt), (cx-size//2, cy-size//4), (cx-size-2, la_y+size//2), 4)
     pygame.draw.line(tmp, col_a(shirt), (cx+size//2, cy-size//4), (cx+size+2, ra_y+size//2), 4)
     # hands
@@ -850,8 +983,7 @@ def draw_person(surf, px, py, char, size=14, bob=0, face_dir=1,
     pygame.draw.circle(tmp, col_a(C_WHITE), (cx+ex_off+3, cy-size//2), 2)
     pygame.draw.circle(tmp, col_a((20,15,30)), (cx+ex_off-2, cy-size//2), 1)
     pygame.draw.circle(tmp, col_a((20,15,30)), (cx+ex_off+4, cy-size//2), 1)
-
-    surf.blit(tmp, (px - size*3, py - size*3))
+    return tmp
 
 def draw_cage_icon(surf, cx, cy, w=40, h=36):
     """Draw a simple cage (no alpha – works on main screen)."""
@@ -1438,6 +1570,7 @@ def run_game(player_name, player_char, online=None):
     g.hurt_cd = 0.0; g.atk_cd = 0.0
     g.moving = False
     g.sprint_lock = False                 # touch: rest after running out of stamina
+    g.fps = 60.0; g.frame_t = time.perf_counter()   # measured frame rate (pause menu)
     g.is_female = (player_char["gender"] == "f")
     TOUCH.reset()
 
@@ -2212,6 +2345,8 @@ def run_game(player_name, player_char, online=None):
             y += bh + gap
         if g.online is not None:
             blit_center(text(FNT_SMALL, "The game keeps running while a friend is online.", (160, 160, 190)), y + 6)
+            y += 26
+        blit_center(text(FNT_SMALL, f"Running at {g.fps:.0f} FPS", (130, 130, 160)), y + 6)
 
     def draw_person_at(x, y, look, size, face, leg, arm, female, alpha=255):
         draw_person(screen, int(x * TILE + TILE // 2 + g.shake_x), int(y * TILE + TILE // 2 + HUD_H + g.shake_y),
@@ -2243,6 +2378,10 @@ def run_game(player_name, player_char, online=None):
     while True:
         dt = min(0.1, clock.tick(FPS) / 1000.0)
         fs = dt * 60.0  # frame scale: game speeds were tuned per 60 FPS frame
+        now_t = time.perf_counter()
+        if not g.paused:
+            g.fps += (1.0 / max(1e-3, now_t - g.frame_t) - g.fps) * 0.05
+        g.frame_t = now_t
         g.tick += 1; g.rpc_timer += dt
         simulate = not (g.paused and g.online is None)
 
@@ -2418,13 +2557,14 @@ def run_game(player_name, player_char, online=None):
             sprint = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
             if not dx and not dy and TOUCH.vec != (0.0, 0.0):
                 dx, dy = TOUCH.vec
-                # Holding the stick at the edge sprints; after running dry, rest
-                # until a third of the stamina is back instead of stuttering.
+            if TOUCH.sprint:
+                # Holding RUN sprints; after running dry, rest until a third of
+                # the stamina is back instead of stuttering.
                 if g.stamina <= 0.5:
                     g.sprint_lock = True
                 elif g.stamina >= g.stamina_cap * 0.33:
                     g.sprint_lock = False
-                sprint = TOUCH.sprint and not g.sprint_lock
+                sprint = not g.sprint_lock
 
         # ── actions ──
         if "restart" in actions and g.lose:
@@ -2603,8 +2743,7 @@ def run_game(player_name, player_char, online=None):
             viewers = [(g.vx, g.vy)]
             if r is not None and r["seen"] and not r.get("shop"):
                 viewers.append((r["vx"], r["vy"]))  # co-op: you share your friend's light
-            build_fog(viewers)
-            screen.blit(fog_surf, (0, HUD_H))
+            draw_fog(viewers)
         draw_objective_path(ox, oy)
         draw_hud()
         draw_stage_banner()
@@ -2624,6 +2763,7 @@ def run_game(player_name, player_char, online=None):
         if TOUCH.enabled:
             items = []
             if not (g.paused or g.in_shop or g.lose or g.down):
+                items.append(("run", "RUN"))
                 if g.stage == "boss" and g.lf1 is not None and g.lf1_hp > 0:
                     items.append(("attack", "HIT"))
                 label = use_label()
