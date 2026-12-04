@@ -1,22 +1,31 @@
 # Trap LEGO FAN 1's Family
 
 Trap the family, escape the house, beat LF1, shop, then on to the next house.
-Play solo or online co-op with a friend. Runs on **Windows** and **Android** (and
-Linux/macOS from source). PC and phone players can play together.
+Play solo or online co-op with a friend, on **Windows** and **Android**. PC and phone
+players can play together.
+
+The game is made with [Godot 4.7](https://godotengine.org) and lives in [`godot/`](godot/).
+The original Python/pygame version is still in the repository root; see
+[Python version](#python-version) below.
 
 ## Get the game
 
 Every push builds both versions on GitHub (Actions tab, workflow **Build Windows and
 Android**, then **Artifacts** at the bottom of the run):
 
-* **TrapLF1-Windows**: unzip it and run `trap_legofan_family/trap_legofan_family.exe`.
-  Keep the whole folder together.
-* **TrapLF1-Android**: two `.apk` files. Almost every phone needs the
-  `arm64-v8a` one; the `armeabi-v7a` one is for old 32-bit phones. Copy it to the
-  phone, open it and allow "install unknown apps" when Android asks. Android 7.0 or
-  newer.
+* **TrapLF1-Windows**: unzip and run `TrapLF1.exe` (one file).
+* **TrapLF1-Android**: `TrapLF1-Android.apk`. Copy it to the phone, open it and allow
+  "install unknown apps" when Android asks. Android 7.0 or newer, 64- and 32-bit phones.
 
-Pushing a tag such as `v2.1.0` also attaches both files to a GitHub release.
+Pushing a tag such as `v3.0.0` also attaches both files to a GitHub release.
+
+Android signing: without the repository secrets `ANDROID_KEYSTORE_BASE64`,
+`ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS`, each build is signed with a new
+key, so uninstall the old app before installing a newer build. With the secrets set,
+new builds install as updates.
+
+On first start on Windows the game imports the Python version's save (coins,
+upgrades, name).
 
 ## Controls
 
@@ -24,52 +33,51 @@ Pushing a tag such as `v2.1.0` also attaches both files to a GitHub release.
 |---|---|---|
 | Move | WASD / arrow keys | drag anywhere on the left half of the screen |
 | Sprint | hold SHIFT | hold the RUN button |
-| Open door / shop / next house | E | the round button that appears (OPEN, SHOP, NEXT) |
-| Hit LF1 | SPACE | the round HIT button |
+| Open door / shop / next house | E | the button that appears (OPEN, SHOP, NEXT) |
+| Hit LF1 | SPACE | the HIT button |
 | Pause / menu | ESC | the MENU button, or Android's Back |
-
-Menus work with the mouse, the keyboard, or by tapping. On a phone the name and
-room-code screens open the on-screen keyboard (tap the box if it is hidden).
 
 ## Online co-op
 
-See [README_MULTIPLAYER.md](README_MULTIPLAYER.md). In short: one player picks
-**HOST ONLINE GAME** and sends the six-character room code, the other picks
-**JOIN ONLINE GAME** and types it in. Phones and PCs can join each other's rooms.
+One player picks **HOST ONLINE GAME** and sends the six-character room code; the other
+picks **JOIN ONLINE GAME** and types it in. See [README_MULTIPLAYER.md](README_MULTIPLAYER.md)
+for how it works. The Godot and Python versions use the same messages, so they can play
+together.
 
-## Run from source
+## Working on the game
+
+Open the `godot/` folder in Godot 4.7 (the free editor from godotengine.org) and press
+F5. Code is in `godot/scripts/`:
+
+| File | What it does |
+|---|---|
+| `main.gd` | window setup and the flow between screens |
+| `screens/game_screen.gd` | the game: stages, family AI, LF1, shop, online sync, HUD |
+| `screens/*.gd` | name, character, main menu, host and join screens |
+| `data.gd` | map, family, characters, speeds and other constants |
+| `gfx.gd` | drawing helpers (characters, rooms, buttons, text) |
+| `touch.gd` | on-screen joystick and buttons |
+| `session.gd`, `metered.gd` | online rooms over Metered Realtime |
+| `save.gd` | save file |
+
+Automated play-through tests (used by CI) run with
+`godot --path godot -- --test=full` (menus + two houses) or `--test=touch`
+(phone controls; set `TRAP_TOUCH=1` and use a wide window).
+
+Exports: `Project > Export` in the editor, or from the command line
+`godot --headless --path godot --export-release "Windows Desktop" ../exports/windows/TrapLF1.exe`
+and `... --export-release "Android" ../exports/android/TrapLF1.apk` (needs the Godot export
+templates, the Android SDK and a keystore set in the editor settings).
+
+## Python version
+
+The first version, in Python/pygame, still runs on a PC:
 
 ```powershell
 py -3.12 -m pip install -r requirements.txt
 py -3.12 trap_legofan_family.py
 ```
 
-Set the environment variable `TRAP_TOUCH=1` to try the phone layout on a PC.
-
-## Build it yourself
-
-**Windows exe** (on Windows):
-
-```powershell
-py -3.12 -m pip install -r requirements.txt pyinstaller
-py -3.12 -m PyInstaller trap_legofan_family.spec
-```
-
-The game ends up in `dist/trap_legofan_family/`; share that whole folder (zip it).
-
-**Android APK** (on Linux, or WSL on Windows) with
-[Buildozer](https://buildozer.readthedocs.io/):
-
-```bash
-sudo apt-get install -y autoconf automake libtool libltdl-dev pkg-config cmake zip unzip \
-    zlib1g-dev libffi-dev libssl-dev gettext autopoint openjdk-21-jdk
-python3 -m pip install buildozer==1.6.0 cython==0.29.37 setuptools
-buildozer android debug        # the APK appears in bin/
-```
-
-For old 32-bit phones run `APP_ANDROID_ARCHS=armeabi-v7a buildozer android debug` as well.
-
-The first build downloads the Android SDK/NDK and compiles Python, SDL2 and pygame,
-which takes a while; later builds are quick. `buildozer.spec` has the settings,
-`main.py` is the Android entry point and `android/recipes/` has the pygame 2.6.1
-and websockets recipes the build uses.
+`trap_legofan_family.spec` builds it into a Windows folder with PyInstaller, and
+`buildozer.spec` with `android/recipes/` builds it for Android with Buildozer (slow on
+phones; the Godot version replaces it there).

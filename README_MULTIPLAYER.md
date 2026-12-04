@@ -1,5 +1,9 @@
 # Trap LEGO FAN 1's Family — online co-op
 
+(Applies to both the Godot version and the Python version; they use the same
+messages and can play together. The Godot version always plays over the Metered
+relay; the Python version on a PC switches to a direct WebRTC link when it can.)
+
 Two players hunt the family in the **same house**, escape together, fight LF1
 together, and move on to the next house together.
 

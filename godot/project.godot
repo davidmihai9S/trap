@@ -1,0 +1,49 @@
+; Engine configuration file.
+; Trap LEGO FAN 1's Family (Godot version). Open this folder in Godot 4.7.
+
+config_version=5
+
+[application]
+
+config/name="Trap LEGO FAN 1's Family"
+config/version="3.0.0"
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+config/icon="res://icon.png"
+config/quit_on_go_back=false
+boot_splash/bg_color=Color(0.047, 0.039, 0.063, 1)
+boot_splash/show_image=false
+
+[autoload]
+
+Save="*res://scripts/save.gd"
+
+[debug]
+
+gdscript/warnings/integer_division=0
+gdscript/warnings/narrowing_conversion=0
+gdscript/warnings/unused_parameter=0
+gdscript/warnings/shadowed_variable=0
+gdscript/warnings/untyped_declaration=0
+
+[display]
+
+window/size/viewport_width=1248
+window/size/viewport_height=1024
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+window/handheld/orientation=4
+window/vsync/vsync_mode=1
+window/energy_saving/keep_screen_on=true
+
+[input_devices]
+
+pointing/emulate_mouse_from_touch=true
+
+[rendering]
+
+textures/vram_compression/import_etc2_astc=true
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+anti_aliasing/quality/msaa_2d=0
+environment/defaults/default_clear_color=Color(0, 0, 0, 1)

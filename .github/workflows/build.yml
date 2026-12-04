@@ -1,6 +1,11 @@
-# Builds the Windows game (zip with the .exe) and the Android APK.
-# Download them from the run's "Artifacts" section. Pushing a tag like v2.1.0
+# Builds the Godot version of the game for Windows (.exe) and Android (.apk).
+# Download them from the run's "Artifacts" section. Pushing a tag like v3.0.0
 # also attaches both files to a GitHub release.
+#
+# Android signing: add repository secrets ANDROID_KEYSTORE_BASE64 (base64 of a
+# .keystore file), ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS so every build is
+# signed with the same key and installs as an update. Without them each build gets a
+# new throwaway key, so the old app has to be uninstalled before installing a new one.
 name: Build Windows and Android
 
 on:
@@ -10,85 +15,116 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  GODOT_VERSION: "4.7.2"
+
 jobs:
-  windows:
-    name: Windows (.exe)
-    runs-on: windows-latest
+  build:
+    name: Godot export (Windows + Android)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+
+      - uses: actions/setup-java@v4
         with:
-          python-version: "3.12"
-      - name: Install dependencies
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Godot and export templates
+        id: godot-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/godot
+            ~/.local/share/godot/export_templates
+          key: godot-${{ env.GODOT_VERSION }}
+
+      - name: Download Godot
+        if: steps.godot-cache.outputs.cache-hit != 'true'
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
-      - name: Smoke test (no window)
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          mkdir -p ~/godot ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+          curl -sSL -o /tmp/godot.zip "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q /tmp/godot.zip -d ~/godot
+          curl -sSL -o /tmp/templates.tpz "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q /tmp/templates.tpz -d /tmp/tpl
+          mv /tmp/tpl/templates/* ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable/
+
+      - name: Configure Godot (Android SDK, signing key)
         env:
-          SDL_VIDEODRIVER: dummy
-          SDL_AUDIODRIVER: dummy
-        run: python -c "import trap_legofan_family as t, p2p_client as p; print('game', t.APP_VERSION, 'online', p.online_available(), 'webrtc', p.WEBRTC_AVAILABLE)"
-      - name: Build the exe
-        run: python -m PyInstaller --noconfirm trap_legofan_family.spec
-      - name: Check the exe starts
-        shell: pwsh
-        env:
-          SDL_VIDEODRIVER: dummy
-          SDL_AUDIODRIVER: dummy
-          LOCALAPPDATA: ${{ runner.temp }}
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          $p = Start-Process -FilePath dist/trap_legofan_family/trap_legofan_family.exe -PassThru
-          Start-Sleep -Seconds 20
-          if ($p.HasExited) { Write-Error "The exe stopped on its own (exit code $($p.ExitCode))"; exit 1 }
-          Stop-Process -Id $p.Id -Force
-          Write-Output "The exe is running"
-      - name: Zip
-        shell: pwsh
-        run: Compress-Archive -Path dist/trap_legofan_family -DestinationPath TrapLF1-Windows.zip
+          echo "GODOT=$HOME/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64" >> $GITHUB_ENV
+          mkdir -p ~/.config/godot
+          minor=$(echo $GODOT_VERSION | cut -d. -f1,2)
+          cat > ~/.config/godot/editor_settings-${minor}.tres <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          EOF
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > $RUNNER_TEMP/release.keystore
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=$KEY_ALIAS" >> $GITHUB_ENV
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=$KEYSTORE_PASS" >> $GITHUB_ENV
+          else
+            keytool -genkeypair -keystore $RUNNER_TEMP/release.keystore -alias trap -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass trapgame -keypass trapgame -dname "CN=Trap LEGO FAN 1's Family"
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=trap" >> $GITHUB_ENV
+            echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=trapgame" >> $GITHUB_ENV
+          fi
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=$RUNNER_TEMP/release.keystore" >> $GITHUB_ENV
+
+      - name: Import project
+        run: $GODOT --headless --path godot --import
+
+      - name: Play-through tests (menus, two houses, touch controls)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1-mesa-dri > /dev/null
+          xvfb-run -a -s "-screen 0 1600x1200x24" $GODOT --path godot --rendering-driver opengl3 \
+            --resolution 1248x1024 -- --test=full 2>&1 | tee full.log
+          grep -q "RESULT ok" full.log
+          TRAP_TOUCH=1 xvfb-run -a -s "-screen 0 2400x1080x24" $GODOT --path godot --rendering-driver opengl3 \
+            --resolution 2400x1080 -- --test=touch 2>&1 | tee touch.log
+          grep -q "RESULT ok" touch.log
+          ! grep -q "SCRIPT ERROR" full.log touch.log
+
+      - name: Export Windows and Android
+        run: |
+          mkdir -p exports/windows exports/android
+          $GODOT --headless --path godot --export-release "Windows Desktop" ../exports/windows/TrapLF1.exe
+          $GODOT --headless --path godot --export-release "Android" ../exports/android/TrapLF1.apk
+          test -s exports/windows/TrapLF1.exe
+          test -s exports/android/TrapLF1.apk
+
+      - name: Check the exported game starts
+        run: |
+          xvfb-run -a $GODOT --main-pack exports/windows/TrapLF1.exe --rendering-driver opengl3 --quit-after 300 2>&1 | tee start.log
+          ! grep -q "SCRIPT ERROR" start.log
+
+      - name: Package
+        run: |
+          cd exports/windows && zip -q ../../TrapLF1-Windows.zip TrapLF1.exe && cd ../..
+          cp exports/android/TrapLF1.apk TrapLF1-Android.apk
+
       - uses: actions/upload-artifact@v4
         with:
           name: TrapLF1-Windows
           path: TrapLF1-Windows.zip
 
-  android:
-    name: Android (.apk)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-      - name: System packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y autoconf automake libtool libltdl-dev pkg-config cmake \
-            zip unzip zlib1g-dev libffi-dev libssl-dev gettext autopoint
-      - name: Install buildozer
-        run: python -m pip install buildozer==1.6.0 cython==0.29.37 setuptools
-      - name: Cache Android SDK/NDK and builds
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.buildozer
-            .buildozer
-          key: buildozer-${{ runner.os }}-${{ hashFiles('buildozer.spec', 'android/recipes/**') }}
-      - name: Build the APK (64-bit phones)
-        run: yes | buildozer android debug
-      - name: Build the APK (older 32-bit phones)
-        run: yes | APP_ANDROID_ARCHS=armeabi-v7a buildozer android debug
       - uses: actions/upload-artifact@v4
         with:
           name: TrapLF1-Android
-          path: bin/*.apk
+          path: TrapLF1-Android.apk
 
   release:
     name: Attach to release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, android]
+    needs: [build]
     runs-on: ubuntu-latest
     permissions:
       contents: write

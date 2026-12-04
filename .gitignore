@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .buildozer/
 bin/
+godot/.godot/
+exports/
+*.idsig
