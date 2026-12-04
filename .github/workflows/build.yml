@@ -30,6 +30,18 @@ jobs:
         run: python -c "import trap_legofan_family as t, p2p_client as p; print('game', t.APP_VERSION, 'online', p.online_available(), 'webrtc', p.WEBRTC_AVAILABLE)"
       - name: Build the exe
         run: python -m PyInstaller --noconfirm trap_legofan_family.spec
+      - name: Check the exe starts
+        shell: pwsh
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+          LOCALAPPDATA: ${{ runner.temp }}
+        run: |
+          $p = Start-Process -FilePath dist/trap_legofan_family/trap_legofan_family.exe -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { Write-Error "The exe stopped on its own (exit code $($p.ExitCode))"; exit 1 }
+          Stop-Process -Id $p.Id -Force
+          Write-Output "The exe is running"
       - name: Zip
         shell: pwsh
         run: Compress-Archive -Path dist/trap_legofan_family -DestinationPath TrapLF1-Windows.zip
