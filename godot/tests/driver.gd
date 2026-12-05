@@ -35,6 +35,7 @@ func _ready() -> void:
 	Save.data["player_name"] = "" if mode in ["full", "monkey"] else ("HostBot" if mode in ["host", "host2"] else ("GuestBot" if mode == "guest" else "Phone"))
 	Save.data["last_character"] = null if mode == "full" else ("Woman 2" if mode == "guest" else "Guy 1")
 	Save.data["room_code"] = ""
+	Save.data["solo_house"] = int(OS.get_environment("TEST_SOLO_HOUSE")) if OS.get_environment("TEST_SOLO_HOUSE") != "" else 0
 	Save.data["skip_cutscenes"] = mode != "full"
 	_run.call_deferred()
 
@@ -139,6 +140,7 @@ func _run() -> void:
 		"host2": await _host_taken()
 		"monkey": await _monkey()
 		"unit": await _unit()
+		"continue": await _continue()
 		"guest": await _guest()
 		_: finish("unknown mode " + mode)
 
@@ -173,7 +175,7 @@ func _full() -> void:
 	tlog("menu: name=%s char=%s" % [Save.data["player_name"], Save.data["last_character"]])
 	await wait_frames(5)
 	await shot("03_menu")
-	click(mm._row(0).get_center())    # PLAY SOLO
+	click(mm._row(mm.actions.find("solo")).get_center())    # PLAY SOLO
 	await _play_bot()
 
 
@@ -320,7 +322,7 @@ func _touch() -> void:
 	await wait_frames(5)
 	await shot("t1_menu")
 	main.dev_skip_hunt = true
-	click(mm._row(0).get_center())
+	click(mm._row(mm.actions.find("solo")).get_center())
 	var g: GameScreen = await wait_for(GameScreen)
 	await wait_frames(10)
 	var vs := get_viewport().get_visible_rect().size
@@ -489,8 +491,9 @@ func _monkey_targets(s) -> Array:
 	## Rects worth clicking on the current screen (buttons), minus the ones that quit.
 	var out := []
 	if s is MainMenuScreen:
-		for i in 4:
-			out.append(s._row(i))
+		for i in s.rows.size():
+			if s.actions[i] != "quit":
+				out.append(s._row(i))
 		return out
 	for prop in s.get_property_list():
 		var v = s.get(prop["name"])
@@ -504,7 +507,7 @@ func _monkey_targets(s) -> Array:
 
 
 func _monkey_blocked(s, pos: Vector2) -> bool:
-	if s is MainMenuScreen and s._row(4).has_point(pos):
+	if s is MainMenuScreen and s._row(s.actions.find("quit")).has_point(pos):
 		return true
 	if s is GameScreen:
 		for k in ["quit", "p_quit"]:
@@ -653,7 +656,7 @@ func _house_rows(g: GameScreen) -> Array:
 
 func _unit() -> void:
 	var mm: MainMenuScreen = await wait_for(MainMenuScreen)
-	click(mm._row(0).get_center())          # solo game to get a GameScreen
+	click(mm._row(mm.actions.find("solo")).get_center())          # solo game to get a GameScreen
 	var g: GameScreen = await wait_for(GameScreen)
 	await wait_frames(5)
 	# --- a long frame while sprinting fast must not pass through a wall ---
@@ -773,3 +776,26 @@ func _unit() -> void:
 	await wait_frames(40)
 	check(g.banner_alpha > 0.9, "the banner comes back when the player leaves (alpha %.2f)" % g.banner_alpha)
 	await finish("ok unit" if unit_fail.is_empty() else "unit failed: " + ", ".join(unit_fail))
+
+
+# ── continue: the main menu offers the house a solo run reached ──────────────
+func _continue() -> void:
+	## Run with TEST_SOLO_HOUSE=3: CONTINUE must be offered and start House 3;
+	## losing must take it away again.
+	var mm: MainMenuScreen = await wait_for(MainMenuScreen)
+	await wait_frames(5)
+	await shot("continue_menu")
+	var idx := mm.actions.find("continue")
+	check(idx == 0 and "HOUSE 3" in mm.rows[0][1], "CONTINUE is offered for House 3 (%s)" % [mm.rows[0][1] if idx == 0 else "missing"])
+	key(KEY_0)
+	var g: GameScreen = await wait_for(GameScreen)
+	await wait_frames(10)
+	check(g != null and g.house == 3 and g.online == null, "CONTINUE starts at House 3 (house %s)" % [g.house if g else "-"])
+	check(Save.get_int("solo_house") == 3, "progress stays saved while playing")
+	g._set_lose("test loss")
+	check(Save.get_int("solo_house") == 0, "losing the run clears CONTINUE")
+	g._leave_to_menu()
+	mm = await wait_for(MainMenuScreen)
+	await wait_frames(3)
+	check(mm.actions.find("continue") == -1 and mm.actions[0] == "solo", "the menu no longer offers CONTINUE")
+	await finish("ok continue" if unit_fail.is_empty() else "continue failed: " + ", ".join(unit_fail))

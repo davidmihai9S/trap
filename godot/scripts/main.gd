@@ -120,7 +120,10 @@ func _run() -> void:
 			Save.write()
 			continue
 		var session: NetSession = null
-		if choice == "host":
+		var start_house := 1
+		if choice == "continue":
+			start_house = maxi(1, Save.get_int("solo_house"))
+		elif choice == "host":
 			var r = await show_screen(HostScreen.new().setup(player_name, ch)).done
 			session = r[0]
 			message = r[1]
@@ -132,7 +135,7 @@ func _run() -> void:
 			message = r[1]
 			if session == null:
 				continue
-		await show_screen(GameScreen.new().setup(player_name, ch, session, dev_skip_hunt)).done
+		await show_screen(GameScreen.new().setup(player_name, ch, session, dev_skip_hunt, start_house)).done
 		dev_skip_hunt = false
 		if session != null and is_instance_valid(session):
 			session.close()

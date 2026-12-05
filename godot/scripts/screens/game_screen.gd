@@ -91,7 +91,7 @@ var hud: DrawLayer
 var map_drawn_for := ""
 
 
-func setup(p_name: String, p_char: Dictionary, p_online: NetSession, dev_skip := false) -> GameScreen:
+func setup(p_name: String, p_char: Dictionary, p_online: NetSession, dev_skip := false, start_house := 1) -> GameScreen:
 	player_name = p_name
 	player_char = p_char
 	online = p_online
@@ -106,7 +106,12 @@ func setup(p_name: String, p_char: Dictionary, p_online: NetSession, dev_skip :=
 	stamina = stamina_cap
 	Save.data["player_name"] = player_name
 	Save.data["last_character"] = player_char.get("label")
-	Save.data["runs_played"] = Save.get_int("runs_played") + 1
+	if start_house > 1 and online == null:   # CONTINUE: same run, from the house reached
+		house = start_house
+	else:
+		Save.data["runs_played"] = Save.get_int("runs_played") + 1
+	if online == null:
+		Save.data["solo_house"] = house
 	if dev_skip and is_host:
 		for m in members:
 			m["caught"] = true
@@ -285,6 +290,8 @@ func _world_msg() -> Dictionary:
 func _start_house(index: int, announce := "") -> void:
 	house = maxi(1, index)
 	house_serial += 1
+	if online == null:
+		Save.data["solo_house"] = house   # CONTINUE starts here
 	members = D.new_family()
 	stage = "family"
 	lf1 = null; lf1_hp = 0
@@ -512,6 +519,8 @@ func _request_action(action: String) -> void:
 
 func _set_lose(msg: String) -> void:
 	lose = true; loss_msg = msg; in_shop = false
+	if online == null:
+		Save.data["solo_house"] = 0   # the run is over: nothing to continue
 	_save_run("lose", true)
 
 

@@ -1,13 +1,12 @@
 class_name MainMenuScreen
 extends Screen
-## Returns "solo", "host", "join", "profile" or "quit".
-
-const ACTIONS := ["solo", "host", "join", "profile", "quit"]
+## Returns "continue", "solo", "host", "join", "profile" or "quit".
 
 var player_name := ""
 var ch := {}
 var message := ""
 var rows := []
+var actions := []
 var selected := 0
 var tick := 0.0
 
@@ -16,13 +15,20 @@ func setup(p_name: String, p_char: Dictionary, p_message: String) -> MainMenuScr
 	player_name = p_name
 	ch = p_char
 	message = p_message
-	rows = [
-		["1", "PLAY SOLO", "Trap the family on your own"],
+	var reached := Save.get_int("solo_house")
+	rows = []
+	actions = []
+	if reached >= 2:
+		rows.append(["0", "CONTINUE  -  HOUSE %d" % reached, "Back to where your solo run got to"])
+		actions.append("continue")
+	rows.append_array([
+		["1", "PLAY SOLO", "Start a new run from House 1" if reached >= 2 else "Trap the family on your own"],
 		["2", "HOST ONLINE GAME", "Get a room code to send to a friend"],
 		["3", "JOIN ONLINE GAME", "Enter the room code your friend sent you"],
 		["C", "CHANGE NAME / CHARACTER", "Currently %s as %s" % [player_name, ch["label"]]],
 		["ESC", "QUIT", "See you next time"],
-	]
+	])
+	actions.append_array(["solo", "host", "join", "profile", "quit"])
 	return self
 
 
@@ -37,11 +43,12 @@ func back() -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	var choice := -1
 	match key_pressed(event):
-		KEY_1, KEY_KP_1: choice = 0
-		KEY_2, KEY_KP_2, KEY_H: choice = 1
-		KEY_3, KEY_KP_3, KEY_J: choice = 2
-		KEY_C: choice = 3
-		KEY_ESCAPE: choice = 4
+		KEY_0, KEY_KP_0: choice = actions.find("continue")
+		KEY_1, KEY_KP_1: choice = actions.find("solo")
+		KEY_2, KEY_KP_2, KEY_H: choice = actions.find("host")
+		KEY_3, KEY_KP_3, KEY_J: choice = actions.find("join")
+		KEY_C: choice = actions.find("profile")
+		KEY_ESCAPE: choice = actions.find("quit")
 		KEY_DOWN, KEY_S: selected = (selected + 1) % rows.size()
 		KEY_UP, KEY_W: selected = (selected - 1 + rows.size()) % rows.size()
 		KEY_ENTER, KEY_KP_ENTER, KEY_SPACE: choice = selected
@@ -53,7 +60,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		if clicked(event, _row(i)):
 			choice = i
 	if choice >= 0:
-		finish(ACTIONS[choice])
+		finish(actions[choice])
 
 
 func _process(delta: float) -> void:
