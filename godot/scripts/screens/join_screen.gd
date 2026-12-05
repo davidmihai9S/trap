@@ -36,7 +36,9 @@ func _ready() -> void:
 	edit.text_changed.connect(_on_text)
 	edit.text_submitted.connect(func(_t): _join())
 	add_child(edit)
+	edit.text = NetSession.normalize_room_code(str(Save.data.get("last_join_code", "")))
 	edit.grab_focus()
+	edit.select_all()       # the last room joined: JOIN to go back in, or just type over it
 
 
 func _on_text(t: String) -> void:
@@ -56,6 +58,8 @@ func _join() -> void:
 		return
 	DisplayServer.virtual_keyboard_hide()
 	edit.queue_free()
+	Save.data["last_join_code"] = code
+	Save.write()
 	session = NetSession.new().setup(player_name, ch, false, code)
 	main.add_child(session)
 

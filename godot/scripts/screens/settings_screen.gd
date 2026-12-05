@@ -1,6 +1,7 @@
 class_name SettingsScreen
 extends Screen
-## Sound, vibration (phones), cutscenes and the FPS counter. Saved right away.
+## Sound, vibration (phones), cutscenes, the FPS counter and fullscreen (PC).
+## Saved right away.
 ## Returns null.
 
 var items := []          # [save key, label, inverted]
@@ -12,6 +13,8 @@ func _ready() -> void:
 	if OS.has_feature("mobile") or Gfx.big_ui:
 		items.append(["vibration", "VIBRATION", false])
 	items.append_array([["skip_cutscenes", "CATCH CUTSCENES (SOLO)", true], ["show_fps", "SHOW FPS COUNTER", false]])
+	if not OS.has_feature("mobile"):
+		items.append(["fullscreen", "FULLSCREEN (F11)", false])
 	b_back = Gfx.button_row(1, _row(items.size()).position.y + 30)[0]
 
 
@@ -25,6 +28,10 @@ func _on(i: int) -> bool:
 
 
 func _toggle(i: int) -> void:
+	if items[i][0] == "fullscreen":
+		main.set_fullscreen(not bool(Save.data.get("fullscreen", false)))
+		queue_redraw()
+		return
 	Save.data[items[i][0]] = not bool(Save.data.get(items[i][0], false))
 	Save.write()
 	if items[i][0] == "sound" and _on(i):

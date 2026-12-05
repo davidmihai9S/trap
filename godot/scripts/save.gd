@@ -29,6 +29,7 @@ func _defaults() -> Dictionary:
 		"skip_cutscenes": false, "room_code": "",
 		"solo_house": 0,   # house reached in the current solo run, for CONTINUE (0: none)
 		"sound": true, "vibration": true, "show_fps": false,
+		"last_join_code": "", "fullscreen": false,
 	}
 
 

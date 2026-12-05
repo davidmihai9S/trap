@@ -827,6 +827,15 @@ func _on_click(hit: String) -> void:
 
 # ── main loop ────────────────────────────────────────────────────────────────
 func _process(delta: float) -> void:
+	if DrawLayer.measure:   # tests: time the game logic
+		var t := Time.get_ticks_usec()
+		_tick(delta)
+		DrawLayer.logic_usec += Time.get_ticks_usec() - t
+	else:
+		_tick(delta)
+
+
+func _tick(delta: float) -> void:
 	if online != null and not is_instance_valid(online):   # closed while quitting
 		online = null
 	var dt := minf(0.1, delta)

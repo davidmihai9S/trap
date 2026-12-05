@@ -32,7 +32,7 @@ func _ready() -> void:
 		max_seconds = float(OS.get_environment("TEST_MAX_SECONDS"))
 	t0 = Time.get_ticks_msec() / 1000.0
 	# fresh profile so the name/character screens show
-	Save.data["player_name"] = "" if mode in ["full", "monkey"] else ("HostBot" if mode in ["host", "host2"] else ("GuestBot" if mode == "guest" else "Phone"))
+	Save.data["player_name"] = "" if mode in ["full", "monkey"] else ("HostBot" if mode in ["host", "host2", "mhost"] else ("GuestBot" if mode == "guest" else "Phone"))
 	Save.data["last_character"] = null if mode == "full" else ("Woman 2" if mode == "guest" else "Guy 1")
 	Save.data["room_code"] = ""
 	Save.data["solo_house"] = int(OS.get_environment("TEST_SOLO_HOUSE")) if OS.get_environment("TEST_SOLO_HOUSE") != "" else 0
@@ -141,6 +141,9 @@ func _run() -> void:
 		"monkey": await _monkey()
 		"unit": await _unit()
 		"continue": await _continue()
+		"perf": await _perf()
+		"mhost": await _monkey_online(true)
+		"mguest": await _monkey_online(false)
 		"guest": await _guest()
 		_: finish("unknown mode " + mode)
 
@@ -685,6 +688,16 @@ func _unit() -> void:
 	click(st._row(0).get_center())
 	await wait_frames(2)
 	check(Save.data.get("sound", true) == was_sound, "tapping again switches it back")
+	var fs_was: bool = Save.data.get("fullscreen", false)
+	main.set_fullscreen(true)
+	await wait_frames(3)
+	check(Save.data.get("fullscreen", false) and DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN,
+		"fullscreen switches on (mode %d)" % DisplayServer.window_get_mode())
+	main.set_fullscreen(false)
+	await wait_frames(3)
+	check(not Save.data.get("fullscreen", true) and DisplayServer.window_get_mode() != DisplayServer.WINDOW_MODE_FULLSCREEN,
+		"and off again")
+	Save.data["fullscreen"] = fs_was
 	key(KEY_ESCAPE)
 	mm = await wait_for(MainMenuScreen)
 	check(mm != null, "BACK returns to the main menu")
@@ -832,3 +845,134 @@ func _continue() -> void:
 	await wait_frames(3)
 	check(mm.actions.find("continue") == -1 and mm.actions[0] == "solo", "the menu no longer offers CONTINUE")
 	await finish("ok continue" if unit_fail.is_empty() else "continue failed: " + ", ".join(unit_fail))
+
+
+# ── perf: time spent in game code per frame ──────────────────────────────────
+func _perf() -> void:
+	## The bot plays solo; per frame we record the time of all _process code and of
+	## the drawing callbacks. The rendering itself (GPU) is not included.
+	stop_house = 99
+	var mm: MainMenuScreen = await wait_for(MainMenuScreen)
+	click(mm._row(mm.actions.find("solo")).get_center())
+	var g: GameScreen = await wait_for(GameScreen)
+	g.bot = _bot
+	DrawLayer.measure = true
+	var proc := []
+	var draw := []
+	var stages := {}
+	var secs := float(OS.get_environment("PERF_SECONDS")) if OS.get_environment("PERF_SECONDS") != "" else 40.0
+	var end := Time.get_ticks_msec() + int(secs * 1000)
+	await wait_frames(30)
+	DrawLayer.usec = 0
+	DrawLayer.logic_usec = 0
+	while Time.get_ticks_msec() < end and is_instance_valid(g) and not g.finished:
+		await get_tree().process_frame
+		proc.append(DrawLayer.logic_usec / 1000.0)
+		draw.append(DrawLayer.usec / 1000.0)
+		stages[g.stage] = stages.get(g.stage, 0) + 1
+		DrawLayer.usec = 0
+		DrawLayer.logic_usec = 0
+	var pct := func(a: Array, q: float) -> float:
+		var b := a.duplicate(); b.sort()
+		return b[mini(b.size() - 1, int(q * b.size()))]
+	var avg := func(a: Array) -> float:
+		var t := 0.0
+		for x in a: t += x
+		return t / maxi(1, a.size())
+	tlog("PERF frames %d, stages %s, house %d" % [proc.size(), stages, g.house])
+	tlog("PERF game logic ms: avg %.2f  p95 %.2f  p99 %.2f  max %.2f" % [avg.call(proc), pct.call(proc, 0.95), pct.call(proc, 0.99), pct.call(proc, 1.0)])
+	tlog("PERF drawing ms: avg %.2f  p95 %.2f  p99 %.2f  max %.2f" % [avg.call(draw), pct.call(draw, 0.95), pct.call(draw, 0.99), pct.call(draw, 1.0)])
+	await finish("ok perf")
+
+
+# ── online monkey: two random players in one room ────────────────────────────
+func _monkey_online(hosting: bool) -> void:
+	rng.seed = int(OS.get_environment("TEST_SEED")) if OS.get_environment("TEST_SEED") != "" else (1 if hosting else 2)
+	stop_house = 99
+	var mm: MainMenuScreen = await wait_for(MainMenuScreen)
+	if hosting:
+		key(KEY_2)
+		var hs: HostScreen = await wait_for(HostScreen)
+		await wait_frames(20)
+		await _type_own_code(hs, OS.get_environment("TEST_CODE"))
+		while not hs.session.can_start():
+			await wait_frames(5)
+		var f := FileAccess.open(OS.get_environment("TEST_ROOM_FILE"), FileAccess.WRITE)
+		f.store_string(hs.session.room); f.close()
+	else:
+		var room := ""
+		while room == "":
+			if FileAccess.file_exists(OS.get_environment("TEST_ROOM_FILE")):
+				room = FileAccess.get_file_as_string(OS.get_environment("TEST_ROOM_FILE")).strip_edges()
+			await wait_frames(10)
+		key(KEY_3)
+		var js: JoinScreen = await wait_for(JoinScreen)
+		await wait_frames(3)
+		await type_text(room.to_lower())
+		click(js.b_join.get_center())
+	var g: GameScreen = await wait_for(GameScreen, 60.0)
+	if g == null:
+		await finish("never got into the game")
+		return
+	tlog("in game, online %s" % [g.online != null])
+	var end := Time.get_ticks_msec() + int((max_seconds - 15.0) * 1000)
+	var held := {}
+	var bot_frames := 0
+	var events := 0
+	var next_log := 0
+	var keys := [KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_W, KEY_A, KEY_S, KEY_D, KEY_E, KEY_SPACE, KEY_ESCAPE,
+		KEY_1, KEY_2, KEY_3, KEY_4, KEY_R, KEY_C, KEY_SHIFT]
+	while Time.get_ticks_msec() < end:
+		if not is_instance_valid(g) or g.finished:
+			await finish("left the game unexpectedly")
+			return
+		if Time.get_ticks_msec() > next_log:
+			next_log = Time.get_ticks_msec() + 15000
+			tlog("mon %d events | house %d stage %s paused %s shop %s lose %s down %s | net %s" % [events, g.house, g.stage,
+				g.paused, g.in_shop, g.lose, g.down, g.online.status if g.online != null else "solo"])
+		if bad_pos == "":
+			_check_positions(g)
+			if bad_pos != "":
+				tlog("BAD POSITION " + bad_pos)
+		for k in held.keys():
+			held[k] -= 1
+			if held[k] <= 0:
+				key_event(k, false); held.erase(k)
+		if bot_frames > 0:
+			bot_frames -= 1
+			if bot_frames == 0:
+				g.bot = Callable()
+		elif rng.randf() < 0.01:
+			bot_frames = rng.randi_range(200, 900)
+			g.paused = false
+			g.bot = _bot
+		var r := rng.randf()
+		if bot_frames > 0 and r < 0.7:
+			pass
+		elif r < 0.45:
+			var k: int = keys[rng.randi() % keys.size()]
+			if not held.has(k) and not (k == KEY_ESCAPE and g.lose):   # ESC on game over = back to the menu
+				if k in [KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_W, KEY_A, KEY_S, KEY_D, KEY_SHIFT] and rng.randf() < 0.6:
+					key_event(k, true); held[k] = rng.randi_range(5, 60)
+				else:
+					key_event(k, true); key_event(k, false)
+		elif r < 0.75:
+			var targets := []
+			for k in g.rects:
+				if not str(k) in ["quit", "p_quit", "p_menu", "l_menu"]:
+					targets.append(g.rects[k])
+			if not targets.is_empty():
+				click(targets[rng.randi() % targets.size()].get_center())
+		elif r < 0.77 and not g.lose:
+			main._notification(NOTIFICATION_WM_GO_BACK_REQUEST)
+		elif r < 0.78:
+			main._notification([NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_APPLICATION_FOCUS_OUT,
+				NOTIFICATION_APPLICATION_RESUMED, NOTIFICATION_APPLICATION_FOCUS_IN][rng.randi() % 4])
+		events += 1
+		await wait_frames(rng.randi_range(1, 5))
+	for k in held.keys():
+		key_event(k, false)
+	g.bot = Callable()
+	var ok: bool = bad_pos == "" and g.online != null and g.online.has_partner()
+	tlog("monkey online done: %d events, house %d, partner %s, bad %s" % [events, g.house, g.online.has_partner() if g.online else false, bad_pos])
+	await finish("ok monkey online" if ok else "monkey online problem: partner %s bad %s" % [g.online != null and g.online.has_partner(), bad_pos])

@@ -37,6 +37,10 @@ upgrades, name).
 | Hit LF1 | SPACE | the HIT button |
 | Pause / menu | ESC | the MENU button, or Android's Back |
 
+Your coins and upgrades are kept between runs, and **CONTINUE** on the main menu takes
+a solo run back to the house it reached. **SETTINGS** (main menu) switches sound
+effects, vibration on phones, the catch cutscenes and an FPS counter.
+
 ## Online co-op
 
 One player picks **HOST ONLINE GAME** and sends the room code (random, or tap **OWN
@@ -54,16 +58,19 @@ F5. Code is in `godot/scripts/`:
 |---|---|
 | `main.gd` | window setup and the flow between screens |
 | `screens/game_screen.gd` | the game: stages, family AI, LF1, shop, online sync, HUD |
-| `screens/*.gd` | name, character, main menu, host and join screens |
+| `screens/*.gd` | name, character, main menu, settings, host and join screens |
+| `sfx.gd` | sound effects (made from simple waveforms at start, no audio files) and vibration |
 | `data.gd` | map, family, characters, speeds and other constants |
 | `gfx.gd` | drawing helpers (characters, rooms, buttons, text) |
 | `touch.gd` | on-screen joystick and buttons |
 | `session.gd`, `metered.gd` | online rooms over Metered Realtime |
 | `save.gd` | save file |
 
-Automated play-through tests (used by CI) run with
-`godot --path godot -- --test=full` (menus + two houses) or `--test=touch`
-(phone controls; set `TRAP_TOUCH=1` and use a wide window).
+Automated tests (used by CI) run with `godot --path godot -- --test=MODE`:
+`full` (menus + two houses), `touch` (phone controls; set `TRAP_TOUCH=1` and use a wide
+window), `unit` (online sync rules, sounds, settings), `continue` (with
+`TEST_SOLO_HOUSE=3`). `monkey` throws random input at every screen and `perf` times
+the game code per frame; `host`/`guest`/`mhost`/`mguest` need the internet.
 
 Exports: `Project > Export` in the editor, or from the command line
 `godot --headless --path godot --export-release "Windows Desktop" ../exports/windows/TrapLF1.exe`

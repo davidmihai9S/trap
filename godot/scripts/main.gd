@@ -15,6 +15,8 @@ func _ready() -> void:
 	Gfx.setup(mobile)
 	if not OS.has_feature("mobile") and not "--test" in " ".join(OS.get_cmdline_user_args()):
 		_size_desktop_window()
+		if Save.data.get("fullscreen", false):
+			DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
 	Engine.max_fps = 0       # as fast as the display refreshes (vsync)
 	board = Node2D.new()
 	add_child(board)
@@ -41,6 +43,25 @@ func _size_desktop_window() -> void:
 	DisplayServer.window_set_size(size)
 	DisplayServer.window_set_position(usable.position + (usable.size - size) / 2)
 	DisplayServer.window_set_title("Trap LEGO FAN 1's Family v" + GameData.APP_VERSION)
+
+
+func set_fullscreen(on: bool) -> void:
+	## PC: F11 / Alt+Enter or the switch in SETTINGS. Remembered for next time.
+	Save.data["fullscreen"] = on
+	Save.write()
+	if on:
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+	else:
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+		_size_desktop_window()
+
+
+func _input(event: InputEvent) -> void:
+	if OS.has_feature("mobile") or not (event is InputEventKey) or not event.pressed or event.echo:
+		return
+	if event.keycode == KEY_F11 or (event.keycode in [KEY_ENTER, KEY_KP_ENTER] and event.alt_pressed):
+		set_fullscreen(DisplayServer.window_get_mode() != DisplayServer.WINDOW_MODE_FULLSCREEN)
+		get_viewport().set_input_as_handled()
 
 
 func _layout() -> void:
