@@ -477,6 +477,38 @@ func _guest() -> void:
 			last = js.session.status
 			tlog("GUEST STATUS " + last)
 		await wait_frames(10)
+	if OS.get_environment("REJOIN_AFTER") != "":
+		# play a while, leave to the menu, then join the same room again
+		var g: GameScreen = await wait_for(GameScreen)
+		if g == null:
+			await finish("rejoin test: never got into the game")
+			return
+		g.bot = _bot
+		await get_tree().create_timer(float(OS.get_environment("REJOIN_AFTER"))).timeout
+		tlog("REJOIN: leaving at house %d stage %s caught %d" % [g.house, g.stage, g.caught])
+		g._leave_to_menu()
+		mm = await wait_for(MainMenuScreen)
+		await wait_frames(60)
+		key(KEY_3)
+		js = await wait_for(JoinScreen)
+		await wait_frames(5)
+		tlog("REJOIN: the join screen offers %s" % js.edit.text)
+		if js.edit.text != room.to_upper():
+			await finish("join screen did not remember the room (%s)" % js.edit.text)
+			return
+		click(js.b_join.get_center())
+		await wait_frames(5)
+		while main.screen == js and not js.finished and js.session != null:
+			await wait_frames(10)
+		g = await wait_for(GameScreen)
+		if g == null:
+			await finish("rejoin failed: %s" % [main.screen.message if main.screen is MainMenuScreen else "no game"])
+			return
+		await wait_frames(30)
+		tlog("REJOIN: back in, house %d stage %s caught %d synced %s" % [g.house, g.stage, g.caught, g.synced])
+		if not g.synced:
+			await finish("rejoin: not synced with the host")
+			return
 	await _play_bot()
 
 
@@ -584,7 +616,8 @@ func _monkey() -> void:
 			or (s is CharSelectScreen and not s.allow_back)
 		if r < 0.30:
 			var k: int = MONKEY_KEYS[rng.randi() % MONKEY_KEYS.size()]
-			if not (in_main and k == KEY_ESCAPE) and not (bot_frames > 0 and k in [KEY_ESCAPE, KEY_M]) and not held.has(k):
+			var on_quit_row: bool = s is MainMenuScreen and s.actions[s.selected] == "quit" and k in [KEY_ENTER, KEY_SPACE]
+			if not (in_main and k == KEY_ESCAPE) and not on_quit_row and not (bot_frames > 0 and k in [KEY_ESCAPE, KEY_M]) and not held.has(k):
 				if k in [KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_W, KEY_A, KEY_S, KEY_D, KEY_SHIFT] and rng.randf() < 0.6:
 					key_event(k, true); held[k] = rng.randi_range(5, 60)
 				else:
@@ -718,6 +751,8 @@ func _unit() -> void:
 	mm = await wait_for(MainMenuScreen)
 	check(mm != null, "BACK returns to the main menu")
 	await wait_frames(3)
+	check(mm._quit_armed_at < 0 and mm.message == "", "the ESC that left SETTINGS does not also arm quitting on the menu (%s)" % mm.message)
+	await wait_frames(3)
 	click(mm._row(mm.actions.find("solo")).get_center())          # solo game to get a GameScreen
 	var g: GameScreen = await wait_for(GameScreen)
 	await wait_frames(5)
@@ -832,6 +867,116 @@ func _unit() -> void:
 	g.lose = false
 	on.free()
 	Save.data["solo_house"] = 0
+	# --- bug hunt 6 ---
+	# a guest whose host leaves before the first house still gets a family
+	var g6 := GameScreen.new().setup("Solo6", GameData.PLAYER_CHARS[0], _fake_session(false))
+	check(g6.members.is_empty() and not g6.synced, "a fresh guest waits for the host's house")
+	var fs6: NetSession = g6.online
+	g6.online = null
+	g6.remote = {"name": "x"}
+	g6._become_solo("Host left.")
+	check(g6.members.size() == GameData.FAMILY.size() and g6.is_host and g6.stage == "family",
+		"going solo before the first house starts a house with a family (%d members)" % g6.members.size())
+	g6.free(); fs6.free()
+	# pausing stops the game when no friend is playing
+	var ns6 := _fake_session(true)
+	g.online = ns6
+	g.remote = null
+	check(g._alone(), "an online room with nobody in it counts as alone (pause works)")
+	g.remote = {"id": "friend", "name": "Friend", "character": {}, "x": 3.0, "y": 3.0, "vx": 3.0, "vy": 3.0, "face": 1,
+		"moving": false, "hp": 5, "down": false, "shop": false, "seen": false}
+	check(not g._alone(), "with a friend playing the game keeps running in the menu")
+	check(g._players().size() == 1, "a friend who just joined (position not seen yet) is not a player yet")
+	g.remote["seen"] = true
+	check(g._players().size() == 2, "once their position arrives they are")
+	ns6.lost = true; ns6._partner_peer = ""
+	check(g._alone(), "a friend whose connection dropped: alone again")
+	g.online = null; g.remote = null
+	ns6.free()
+	# a guest that sold the family keeps it sold after leaving and rejoining the same house
+	g.is_host = false
+	g.run_id = "run1"
+	g.house_serial = 4
+	for m in g.members:
+		m["caught"] = true; m["sold"] = false
+	g.currency = 0
+	g._sell_caught_family()
+	var earned: int = g.currency
+	var rows6 := _house_rows(g)
+	g.synced = false   # like a new GameScreen after rejoining
+	g._apply_house({"t": "house", "h": g.house, "n": 4, "r": "run1", "reset": false, "s": "postboss", "m": rows6})
+	g.currency = 0
+	g._sell_caught_family()
+	check(earned > 0 and g.currency == 0, "rejoining the same house cannot sell the family again (%d, then %d)" % [earned, g.currency])
+	g._apply_house({"t": "house", "h": g.house + 1, "n": 5, "r": "run1", "reset": true, "s": "postboss", "m": rows6})
+	for m in g.members:
+		m["caught"] = true
+	g._sell_caught_family()
+	check(g.currency > 0, "the next house's family can be sold")
+	g.is_host = true
+	g.run_id = ""
+	# a friend leaving mid-fight: LF1 drops to solo strength (same share of HP)
+	var ns8 := _fake_session(true)
+	g.online = ns8
+	g.remote = {"id": "friend", "name": "Friend", "character": {}, "x": 3.0, "y": 3.0, "vx": 3.0, "vy": 3.0, "face": 1,
+		"moving": false, "hp": 5, "down": false, "shop": false, "seen": true}
+	var house_was: int = g.house
+	g.house = 2
+	g.stage = "boss"
+	g.lf1 = {"x": 10.0, "y": 3.0, "vis_x": 10.0, "vis_y": 3.0}
+	g.lf1_max = 15; g.lf1_hp = 10; g.lf1_coop = true
+	ns8._incoming = [{"t": "_left", "reason": "Friend left the game."}]
+	g._network_in()
+	check(g.remote == null and g.lf1_max == 10 and g.lf1_hp == 7, "LF1 goes from 10/15 (co-op) to %d/%d when the friend leaves" % [g.lf1_hp, g.lf1_max])
+	g.online = null; g.lf1 = null; g.lf1_hp = 0; g.stage = "family"; g.house = house_was
+	ns8.free()
+	# runs: a guest joining does not count as a run
+	var runs0 := Save.get_int("runs_played")
+	var g7 := GameScreen.new().setup("Guest7", GameData.PLAYER_CHARS[0], _fake_session(false))
+	check(Save.get_int("runs_played") == runs0, "joining a friend's game does not count a run")
+	var fs7: NetSession = g7.online
+	g7.free(); fs7.free()
+	# the same player id on every launch (kept in the save)
+	var id1 := NetSession.player_id()
+	check(id1.length() >= 8 and NetSession.player_id() == id1 and str(Save.data.get("player_id")) == id1,
+		"every session uses the install's saved player id")
+	# the save survives a write that was cut short
+	var tpath := "user://recovery_test.json"
+	for ext in ["", ".tmp", ".bak"]:
+		if FileAccess.file_exists(tpath + ext):
+			DirAccess.remove_absolute(tpath + ext)
+	var wf := FileAccess.open(tpath + ".tmp", FileAccess.WRITE)
+	wf.store_string(JSON.stringify({"currency": 123, "player_name": "Rec"})); wf.close()
+	var env_was := OS.get_environment("TRAP_SAVE_FILE")
+	OS.set_environment("TRAP_SAVE_FILE", tpath)
+	var sv = load("res://scripts/save.gd").new()
+	sv._ready()
+	check(sv.get_int("currency") == 123 and FileAccess.file_exists(tpath) and not FileAccess.file_exists(tpath + ".tmp"),
+		"a save left only as .tmp is recovered (coins %d)" % sv.get_int("currency"))
+	var bf := FileAccess.open(tpath, FileAccess.WRITE)
+	bf.store_string("{ broken"); bf.close()
+	var kf := FileAccess.open(tpath + ".bak", FileAccess.WRITE)
+	kf.store_string(JSON.stringify({"currency": 77})); kf.close()
+	var sv2 = load("res://scripts/save.gd").new()
+	sv2._ready()
+	check(sv2.get_int("currency") == 77, "a broken save falls back to the previous copy (coins %d)" % sv2.get_int("currency"))
+	var tf := FileAccess.open(tpath, FileAccess.WRITE)
+	tf.store_string(JSON.stringify({"currency": 5, "sound": "no", "sold_ids": "abc", "upgrades": [1, 2], "solo_house": "x", "player_name": 7}))
+	tf.close()
+	var sv3 = load("res://scripts/save.gd").new()
+	sv3._ready()
+	check(sv3.get_int("currency") == 5 and sv3.data["sound"] is bool and sv3.data["sold_ids"] is Array
+		and sv3.data["upgrades"] is Dictionary and sv3.get_int("solo_house") == 0 and sv3.data["player_name"] is String,
+		"wrong kinds of values in a save fall back to the defaults")
+	sv3.free()
+	sv2.data["currency"] = 88
+	check(sv2.write() and not FileAccess.file_exists(tpath + ".tmp") and not FileAccess.file_exists(tpath + ".bak"),
+		"a normal write leaves just the save")
+	OS.set_environment("TRAP_SAVE_FILE", env_was)
+	for ext in ["", ".tmp", ".bak"]:
+		if FileAccess.file_exists(tpath + ext):
+			DirAccess.remove_absolute(tpath + ext)
+	sv.free(); sv2.free()
 	# --- session rules ---
 	var s2 := _fake_session(true)
 	s2._resume("peer2")

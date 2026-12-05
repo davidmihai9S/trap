@@ -90,6 +90,17 @@ static func normalize_room_code(text: String) -> String:
 	return out.substr(0, CODE_MAX)
 
 
+static func player_id() -> String:
+	## The same id on every launch (kept in the save): a friend whose app was closed
+	## is recognised when they come back, instead of the room looking full.
+	var pid := str(Save.data.get("player_id", ""))
+	if pid.length() < 8:
+		pid = Crypto.new().generate_random_bytes(5).hex_encode()
+		Save.data["player_id"] = pid
+		Save.write()
+	return pid
+
+
 static func valid_room_code(code: String) -> bool:
 	return code.length() >= CODE_MIN and code.length() <= CODE_MAX and normalize_room_code(code) == code
 
@@ -98,7 +109,7 @@ func setup(p_name: String, p_character: Dictionary, host: bool, code := "") -> N
 	player_name = p_name.substr(0, 24)
 	character = p_character.duplicate(true)
 	is_host = host
-	client_id = Crypto.new().generate_random_bytes(5).hex_encode()
+	client_id = player_id()
 	room = normalize_room_code(code)
 	if not valid_room_code(room):
 		room = new_room_code()
@@ -438,6 +449,10 @@ func _handshake(from: String, data: Dictionary) -> void:
 				_resume(from)
 			_send_welcome(from)
 			return
+		if partner != null and lost:
+			# Our friend dropped and someone else joins (or they came back on a
+			# reinstalled app or the PC version): let them in instead of "room full".
+			_drop_partner("%s didn't come back." % partner["name"])
 		if partner != null:
 			_client.send_to(from, {"t": "room_full"})
 			return

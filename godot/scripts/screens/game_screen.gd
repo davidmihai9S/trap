@@ -26,6 +26,8 @@ var banner_alpha := 1.0   # the objective banner fades while a player is under i
 var banner_under := false
 var solo_run := false     # started as a solo game (not an online game that went solo)
 var owns_continue := false   # this run is the one CONTINUE points at
+var run_id := ""          # host: random per game; guest: the host's (sent in house messages)
+var lf1_coop := false     # LF1 got co-op HP (1.5x)
 var house_serial := 0      # +1 for every house the host starts (restarts too); guests track it
 var world_mismatch_since := 0.0
 var world_seen := false   # guest: had a world update before (sounds only for news)
@@ -114,9 +116,12 @@ func setup(p_name: String, p_char: Dictionary, p_online: NetSession, dev_skip :=
 	if start_house > 1 and solo_run:   # CONTINUE: same run, from the house reached
 		house = start_house
 		owns_continue = true
-	else:
+	elif is_host:
 		# a new run: the saved CONTINUE stays until this one gets past house 1
+		# (a guest joining someone's game does not start a run)
 		Save.data["runs_played"] = Save.get_int("runs_played") + 1
+	if is_host:
+		run_id = Crypto.new().generate_random_bytes(4).hex_encode()
 	if dev_skip and is_host:
 		for m in members:
 			m["caught"] = true
@@ -258,7 +263,13 @@ func _players() -> Array:
 
 
 func _remote_active() -> bool:
-	return remote != null and online != null and online.connected() and online.silent_for() < 4.0
+	return remote != null and remote.get("seen", false) and online != null and online.connected() \
+		and online.silent_for() < 4.0
+
+
+func _alone() -> bool:
+	## No friend is playing with us right now: pausing stops the game.
+	return online == null or remote == null or not online.connected()
 
 
 func _reset_player() -> void:
@@ -279,7 +290,7 @@ func _house_msg(reset: bool) -> Dictionary:
 	var rows := []
 	for m in members:
 		rows.append([snappedf(m["x"], 0.01), snappedf(m["y"], 0.01), int(m["caught"])])
-	return {"t": "house", "h": house, "n": house_serial, "reset": reset, "s": stage, "m": rows}
+	return {"t": "house", "h": house, "n": house_serial, "r": run_id, "reset": reset, "s": stage, "m": rows}
 
 
 func _world_msg() -> Dictionary:
@@ -361,6 +372,8 @@ func _apply_house(msg: Dictionary) -> void:
 		or (new_serial >= 0 and new_serial != house_serial)
 	if new_serial >= 0:
 		house_serial = new_serial
+	if msg.get("r") is String:
+		run_id = str(msg["r"]).substr(0, 16)
 	world_mismatch_since = 0.0
 	if fresh:
 		_reset_player()
@@ -372,6 +385,7 @@ func _apply_house(msg: Dictionary) -> void:
 			if r is Array and r.size() >= 2:
 				ms.append(D.new_member(D.FAMILY[i], D.num(r[0], 1.0), D.num(r[1], 1.0), bool(r[2]) if r.size() > 2 else false))
 		members = ms if ms.size() == D.FAMILY.size() else D.new_family()
+		_restore_sold()   # rejoining the same house: what we sold stays sold
 	else:
 		for i in members.size():
 			var r = rows[i]
@@ -457,15 +471,31 @@ func _apply_world(msg: Dictionary) -> void:
 	world_seen = true
 
 
+func _lf1_to_solo() -> void:
+	## The friend is gone mid-fight: LF1 back to solo strength, same share of HP left.
+	if lf1 == null or lf1_hp <= 0 or not lf1_coop:
+		return
+	var solo_max := 8 + (house - 1) * 2
+	lf1_hp = clampi(int(ceil(float(lf1_hp) * solo_max / maxi(1, lf1_max))), 1, solo_max)
+	lf1_max = solo_max
+	lf1_coop = false
+
+
 func _become_solo(reason: String) -> void:
 	if online != null:
 		online.close()
 	online = null
 	remote = null
+	var had_house := synced and members.size() == D.FAMILY.size()
 	is_host = true
 	synced = true
-	if stage == "boss" and lf1 == null:
+	if not had_house:   # the host left before sending its house: start one of our own
+		_start_house(maxi(1, house))
+	elif stage == "boss" and lf1 == null:
 		_spawn_lf1()
+	elif stage == "boss":
+		lf1_coop = lf1_max > 8 + (house - 1) * 2   # the host's LF1 had co-op HP
+		_lf1_to_solo()
 	_popup(reason + " Continuing solo.", 3.5)
 
 
@@ -496,6 +526,7 @@ func _spawn_lf1() -> void:
 	lf1 = {"x": float(spawn_c), "y": 3.0, "vis_x": float(spawn_c), "vis_y": 3.0}
 	lf1_max = int((8 + (house - 1) * 2) * (1.5 if coop else 1.0))
 	lf1_hp = lf1_max
+	lf1_coop = coop
 	_say("LF1 spotted you!", 2.2)
 
 
@@ -681,6 +712,21 @@ func _buy_upgrade(key: String, label: String) -> void:
 	save_msg = "Bought %s (Lv %d)." % [label, upgrades[key]]; save_msg_timer = 1.5
 
 
+func _sold_key() -> String:
+	## Guest: which host house our "sold" marks belong to.
+	return "%s:%d" % [run_id, house_serial] if run_id != "" and not is_host else ""
+
+
+func _restore_sold() -> void:
+	var key := _sold_key()
+	if key == "" or str(Save.data.get("sold_key", "")) != key:
+		return
+	var ids: Array = Save.data.get("sold_ids", [])
+	for m in members:
+		if str(m["id"]) in ids:
+			m["sold"] = true
+
+
 func _sell_caught_family() -> void:
 	var sold := []
 	for m in members:
@@ -695,6 +741,9 @@ func _sell_caught_family() -> void:
 		m["sold"] = true
 	currency += value
 	Sfx.play("coins")
+	if _sold_key() != "":   # remembered, so leaving and rejoining cannot sell them again
+		Save.data["sold_key"] = _sold_key()
+		Save.data["sold_ids"] = members.filter(func(mm): return mm.get("sold", false)).map(func(mm): return str(mm["id"]))
 	_save_run("sell_family", true)
 	save_msg = "Sold %d family for %d coins." % [sold.size(), value]; save_msg_timer = 2.0
 
@@ -742,7 +791,7 @@ func app_paused() -> void:
 	if finished:
 		return
 	_save_run("background", true)
-	if online == null:
+	if _alone():
 		paused = true
 	main.touch.reset()
 
@@ -856,7 +905,7 @@ func _tick(delta: float) -> void:
 	banner_alpha = lerpf(banner_alpha, 0.22 if banner_under else 1.0, 1.0 - exp(-8.0 * dt))
 	var fs := dt * 60.0     # the PC version's speeds are per 60 fps frame
 	tick += fs
-	var simulate := not (paused and online == null)
+	var simulate := not (paused and _alone())
 
 	_network_in()
 	if finished:
@@ -1115,6 +1164,7 @@ func _network_in() -> void:
 		elif t == "_left":
 			if is_host:
 				remote = null
+				_lf1_to_solo()
 				_popup("%s Room %s stays open." % [msg.get("reason", "Your friend left."), online.room], 3.5)
 			else:
 				_become_solo(str(msg.get("reason", "The host left.")))
@@ -1612,11 +1662,11 @@ func _draw_pause(ci: CanvasItem) -> void:
 	var bh := 62.0 if Gfx.big_ui else 50.0
 	var gap := 12.0 if Gfx.big_ui else 10.0
 	var y := D.WIN_H / 2 - items.size() * (bh + gap) / 2 + 30
-	Gfx.text_center(ci, "PAUSED" if online == null else "MENU", D.WIN_W / 2, y - 70, Gfx.S_BIG, Gfx.col(D.C_YELLOW))
+	Gfx.text_center(ci, "PAUSED" if _alone() else "MENU", D.WIN_W / 2, y - 70, Gfx.S_BIG, Gfx.col(D.C_YELLOW))
 	for it in items:
 		rects[it[0]] = Gfx.button(ci, Rect2(D.WIN_W / 2 - 220, y, 440, bh), it[1], it[2])
 		y += bh + gap
-	if online != null:
+	if not _alone():
 		Gfx.text_center(ci, "The game keeps running while a friend is online.", D.WIN_W / 2, y + 6, Gfx.S_SMALL, Gfx.col([160, 160, 190]))
 		y += 26
 	Gfx.text_center(ci, "Running at %d FPS" % Engine.get_frames_per_second(), D.WIN_W / 2, y + 6, Gfx.S_SMALL, Gfx.col([130, 130, 160]))

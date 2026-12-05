@@ -2,23 +2,39 @@ extends Node
 ## Save data (autoload "Save"). Same fields as the PC version's save.json. On first
 ## start on Windows it imports the PC version's save, so coins and upgrades carry over.
 
-const SAVE_PATH := "user://save.json"
 const SCHEMA_VERSION := 1
 
 var data := {}
+var save_path := "user://save.json"   # tests use their own file (see _ready)
 
 
 func _ready() -> void:
+	var testing := " ".join(OS.get_cmdline_user_args()).contains("--test=")
+	if OS.get_environment("TRAP_SAVE_FILE") != "":
+		save_path = OS.get_environment("TRAP_SAVE_FILE")
+	elif testing:
+		save_path = "user://test_save.json"   # never touch the player's real save
 	data = _defaults()
-	if FileAccess.file_exists(SAVE_PATH):
-		_merge(_read_json(SAVE_PATH))
-	else:
+	# The save, or if a write was cut short: the new copy (.tmp), then the old one (.bak).
+	for path in [save_path, save_path + ".tmp", save_path + ".bak"]:
+		var loaded := _read_json(path) if FileAccess.file_exists(path) else {}
+		if not loaded.is_empty():
+			_merge(loaded)
+			if path != save_path:
+				print("[SAVE] Recovered the save from ", path)
+				write()
+			break
+	if not FileAccess.file_exists(save_path) and not testing:
 		var old := _old_pc_save_path()
 		if old != "" and FileAccess.file_exists(old):
 			_merge(_read_json(old))
 			data["current_run"] = null
 			print("[SAVE] Imported the PC version's save from ", old)
 			write()
+	if str(data.get("player_id", "")).length() < 8:
+		# one id per install: a friend whose app was closed is recognised when they rejoin
+		data["player_id"] = Crypto.new().generate_random_bytes(5).hex_encode()
+		write()
 
 
 func _defaults() -> Dictionary:
@@ -29,7 +45,8 @@ func _defaults() -> Dictionary:
 		"skip_cutscenes": false, "room_code": "",
 		"solo_house": 0,   # house reached in the current solo run, for CONTINUE (0: none)
 		"sound": true, "vibration": true, "show_fps": false,
-		"last_join_code": "", "fullscreen": false,
+		"last_join_code": "", "fullscreen": false, "player_id": "",
+		"sold_key": "", "sold_ids": [],   # guest: what was sold in the host's current house
 	}
 
 
@@ -52,8 +69,14 @@ func _read_json(path: String) -> Dictionary:
 
 func _merge(loaded: Dictionary) -> void:
 	for k in loaded:
-		if data.has(k):
-			data[k] = loaded[k]
+		if not data.has(k):
+			continue
+		var d = data[k]
+		var v = loaded[k]
+		# keep the default when a damaged or hand-edited save has the wrong kind of value
+		var numbers: bool = (d is int or d is float) and (v is int or v is float)
+		if d == null or typeof(v) == typeof(d) or numbers:
+			data[k] = v
 	if not (data.get("upgrades") is Dictionary):
 		data["upgrades"] = {}
 	for k in ["runs_played", "best_caught", "best_progress", "best_house", "currency"]:
@@ -66,25 +89,33 @@ func _merge(loaded: Dictionary) -> void:
 
 
 func write() -> bool:
+	## Write the new save next to the old one, then swap them. There is always a
+	## complete copy on disk (save, .tmp or .bak) that _ready can load, even if the
+	## game is killed half way (Windows cannot rename over a file, so the old one
+	## has to move out of the way first).
 	data["schema_version"] = SCHEMA_VERSION
 	data["last_saved"] = Time.get_unix_time_from_system()
-	var tmp := SAVE_PATH + ".tmp"
+	var tmp := save_path + ".tmp"
+	var bak := save_path + ".bak"
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
 		push_warning("[SAVE] Write failed: %s" % FileAccess.get_open_error())
 		return false
 	f.store_string(JSON.stringify(data, "  "))
 	f.close()
-	var dir := DirAccess.open("user://")
+	var dir := DirAccess.open(save_path.get_base_dir())
 	if dir == null:
 		return false
-	# Write-then-rename so a crash never leaves a half-written save behind.
-	var src := tmp.trim_prefix("user://")
-	var dst := SAVE_PATH.trim_prefix("user://")
-	if dir.rename(src, dst) == OK:
+	if FileAccess.file_exists(save_path):
+		if FileAccess.file_exists(bak):
+			dir.remove(bak)
+		dir.rename(save_path, bak)
+	if dir.rename(tmp, save_path) == OK:
+		dir.remove(bak)
 		return true
-	dir.remove(dst)   # some platforms refuse to rename over an existing file
-	return dir.rename(src, dst) == OK
+	if not FileAccess.file_exists(save_path) and FileAccess.file_exists(bak):
+		dir.rename(bak, save_path)   # put the old save back; the new one stays in .tmp
+	return false
 
 
 func get_int(key: String) -> int:
