@@ -10,10 +10,14 @@ together, and move on to the next house together.
 ## How to play online
 
 1. Both players start the game and pick a name and character (remembered next time).
-2. One player chooses **HOST ONLINE GAME**. A six-character room code appears and is
-   copied to the clipboard.
+2. One player chooses **HOST ONLINE GAME**. A random six-character room code appears
+   and is copied to the clipboard. To pick the code yourself, press **OWN CODE** and
+   type 4 to 12 letters or numbers (for example `DAVID7`); the game remembers it for
+   next time. If someone else is already hosting with that code, the game says so and
+   asks for another one.
 3. Send that code to your friend. They choose **JOIN ONLINE GAME** and type (or
-   CTRL+V / PASTE) the code.
+   CTRL+V / PASTE) the code. On a phone it is fine to switch to a chat app to send or
+   copy the code: the room stays open and the game reconnects when you come back.
 4. The game starts for both as soon as you're connected. The host can also press
    **START NOW** (or ENTER) to start right away; the friend can join the running game
    later with the same code (it stays in the bottom-left corner of the host's screen).
@@ -34,6 +38,11 @@ If LF1 knocks you **down**, your friend has to finish him; you get back up when 
 beaten. If both players are down, the run is lost and either player can press **R**
 for a new run. If your friend leaves, you keep playing solo.
 
+If a connection drops (a phone switched apps, locked the screen or lost signal), the
+game reconnects to the same room by itself and the other player waits up to five
+minutes for them, then carries on solo. The badge shows "no signal" while the friend's
+game is paused and "lost the connection" while waiting for them.
+
 The bottom-left badge shows the connection: **Direct** (peer-to-peer WebRTC) or
 **Relay** (through Metered, used while the direct link is being set up, when a
 firewall blocks it, and whenever a phone is playing) plus the ping.
@@ -51,6 +60,12 @@ firewall blocks it, and whenever a phone is playing) plus the ping.
   and requests (catch, attack, open door, next house, restart) that the host checks.
 * Two players max; a third person using the code gets "room full". Both players need
   the same game version (it is checked during the handshake).
+* Players are recognised by a game id, not by their Metered connection, so a player
+  who reconnects (new connection) takes their old place. When a host opens a room it
+  asks anyone already in the channel whether they are hosting it (`host_check` →
+  `room_taken`), which is how a code that is already in use is spotted.
+* The Python version can join rooms with random codes; it only accepts six-character
+  codes without 0, 1, I and O, so give a Python player a random code.
 
 The publishable Metered key is embedded in `p2p_client.py`. In the Metered dashboard,
 allow its channel access for `trap-game-*` with `subscribe`, `publish`, `presence`

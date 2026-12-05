@@ -317,22 +317,29 @@ func _apply_house(msg: Dictionary) -> void:
 	var rows = msg.get("m")
 	if not (rows is Array) or rows.size() != D.FAMILY.size():
 		return
-	if msg.get("reset", false) or not synced:
+	var new_house := maxi(1, int(D.num(msg.get("h"), 1, 1, 10000)))
+	# fresh: a new house (or our first one). Otherwise this is a resync after a
+	# reconnect: keep our position and only fix what changed.
+	var fresh: bool = msg.get("reset", false) or not synced or new_house != house
+	if fresh:
 		_reset_player()
-	house = maxi(1, int(D.num(msg.get("h"), 1, 1, 10000)))
+	house = new_house
 	var ms := []
 	for i in D.FAMILY.size():
 		var r = rows[i]
 		if r is Array and r.size() >= 2:
 			ms.append(D.new_member(D.FAMILY[i], D.num(r[0], 1.0), D.num(r[1], 1.0), bool(r[2]) if r.size() > 2 else false))
 	members = ms if ms.size() == D.FAMILY.size() else D.new_family()
-	lf1 = null
-	stage = "family"
 	var st = msg.get("s")
-	if st in ["escape", "outside", "boss", "postboss"]:
+	if not (st in ["family", "escape", "outside", "boss", "postboss"]):
+		st = "family"
+	if fresh:
+		lf1 = null
+		stage = "family"
+	if st != stage:
 		_enter_stage(st, false)
 	_recount()
-	if not synced or msg.get("reset", false):
+	if fresh:
 		_say("House %d: trap the family!" % house, 2.5)
 	synced = true
 
@@ -742,6 +749,8 @@ func _on_click(hit: String) -> void:
 
 # ── main loop ────────────────────────────────────────────────────────────────
 func _process(delta: float) -> void:
+	if online != null and not is_instance_valid(online):   # closed while quitting
+		online = null
 	var dt := minf(0.1, delta)
 	var fs := dt * 60.0     # the PC version's speeds are per 60 fps frame
 	tick += fs
@@ -982,6 +991,8 @@ func _on_cutscene_done() -> void:
 func _network_in() -> void:
 	if online == null:
 		return
+	if stage_msg_timer <= 0 and (online.offline or (online.lost and not is_host)):
+		_say("No connection. Reconnecting..." if online.offline else "Waiting for %s to come back..." % (partner_name() if partner_name() != null else "the host"), 0.5)
 	for msg in online.poll():
 		var t = msg.get("t")
 		if t == "_joined":
@@ -1000,6 +1011,17 @@ func _network_in() -> void:
 			else:
 				_become_solo(str(msg.get("reason", "The host left.")))
 				return
+		elif t == "_offline":
+			_popup("Connection lost. Reconnecting...", 2.5)
+		elif t == "_lost":
+			if remote != null and not online.offline:
+				_popup("%s Waiting for them to come back." % msg.get("reason", "Your friend lost the connection."), 3.0)
+		elif t == "_resumed":
+			if remote != null:
+				_popup("%s is back!" % remote["name"] if is_host else "Reconnected to %s!" % remote["name"], 2.5)
+			if is_host:   # they may have missed a stage or a new house
+				_net_send(_house_msg(false))
+				_net_send(_world_msg(), "w")
 		elif t == "_error":
 			_become_solo(str(msg.get("message", "Connection lost.")))
 			return
@@ -1352,7 +1374,16 @@ func _draw_online_badge(ci: CanvasItem) -> void:
 		return
 	var label: String
 	var c: Array
-	if remote != null:
+	if online.offline:
+		label = "NO CONNECTION  |  reconnecting to room %s..." % online.room
+		c = D.C_RED
+	elif remote != null and online.lost:
+		label = "%s lost the connection  |  waiting for them to come back..." % partner_name()
+		c = D.C_RED
+	elif remote != null and online.silent_for() > 3.0:
+		label = "ONLINE  %s  |  no signal for %ds (app in the background?)" % [partner_name(), int(online.silent_for())]
+		c = [230, 160, 100]
+	elif remote != null:
 		var ping := " %dms" % online.ping_ms if online.ping_ms >= 0 else ""
 		label = "ONLINE  %s  |  Relay%s" % [partner_name(), ping]
 		c = [230, 200, 120]

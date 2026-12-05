@@ -56,6 +56,15 @@ func _notification(what: int) -> void:
 		screen.back()
 	elif what in [NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_WM_CLOSE_REQUEST]:
 		screen.app_paused()
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_close_sessions()
+
+
+func _close_sessions() -> void:
+	## Quitting: tell the friend we left (otherwise they wait for us to come back).
+	for c in get_children():
+		if c is NetSession:
+			c.close()
 
 
 func show_screen(s: Screen) -> Screen:
@@ -71,6 +80,7 @@ func show_screen(s: Screen) -> Screen:
 func quit() -> void:
 	if screen != null:
 		screen.app_paused()
+	_close_sessions()
 	get_tree().quit()
 
 

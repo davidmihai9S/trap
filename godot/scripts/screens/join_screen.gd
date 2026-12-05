@@ -25,12 +25,12 @@ func _top() -> float:
 
 
 func _ready() -> void:
-	var w := 460.0
-	box = Rect2(GameData.WIN_W / 2.0 - w / 2, _top() + 110, w, 84)
+	var w := 640.0
+	box = Rect2(GameData.WIN_W / 2.0 - w / 2, _top() + 110, w, Gfx.fs(Gfx.S_HUGE) + 26)
 	var r := Gfx.button_row(3, box.end.y + 70)
 	b_back = r[0]; b_paste = r[1]; b_join = r[2]
 	b_cancel = Gfx.button_row(1, 560)[0]
-	edit = make_line_edit(box, Gfx.S_HUGE, 12)
+	edit = make_line_edit(box, Gfx.S_HUGE, NetSession.CODE_MAX)
 	edit.alignment = HORIZONTAL_ALIGNMENT_CENTER
 	edit.placeholder_text = "CODE"
 	edit.text_changed.connect(_on_text)
@@ -50,8 +50,8 @@ func _on_text(t: String) -> void:
 
 func _join() -> void:
 	var code := NetSession.normalize_room_code(edit.text)
-	if code.length() != NetSession.ROOM_CODE_LEN:
-		error_msg = "Room codes have %d characters." % NetSession.ROOM_CODE_LEN
+	if not NetSession.valid_room_code(code):
+		error_msg = "Room codes have %d to %d letters or numbers." % [NetSession.CODE_MIN, NetSession.CODE_MAX]
 		queue_redraw()
 		return
 	DisplayServer.virtual_keyboard_hide()
@@ -88,6 +88,8 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _process(_delta: float) -> void:
+	if session != null and not is_instance_valid(session):   # closed while quitting
+		return
 	if session != null:
 		if session.error != "":
 			var msg := session.error
@@ -104,8 +106,11 @@ func _process(_delta: float) -> void:
 
 func _draw() -> void:
 	var cx := GameData.WIN_W / 2.0
+	if session != null and not is_instance_valid(session):
+		return
 	if session != null:
-		OnlineScreens.waiting(self, "JOINING ROOM", session.room, [], session.status, false)
+		var lines := [["If your friend switched apps to send the code, the game connects when they come back.", [150, 150, 175]]]
+		OnlineScreens.waiting(self, "JOINING ROOM", session.room, lines, session.status, false)
 		Gfx.button(self, b_cancel, "CANCEL")
 		return
 	Gfx.text_center(self, "JOIN ONLINE GAME", cx, _top(), Gfx.S_BIG, Gfx.col(GameData.C_YELLOW))

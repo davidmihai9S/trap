@@ -6,16 +6,31 @@ extends Node
 ## Metered about 8 times a second; messages with the same key replace each other while
 ## they wait, so only the newest position/world update goes out.
 ## Wire-compatible with the PC version, so PC and Godot players can play together.
+##
+## Phones pause the game while it is in the background (e.g. to send the room code in
+## a chat app) and the service drops a silent connection after about a minute. So when
+## our connection drops we reconnect to the same room, and players are recognised by
+## their game id, not their connection: a friend who comes back on a new connection
+## picks up where they left off. A friend who disappears without saying bye is "lost"
+## for up to LOST_GRACE seconds before they count as gone.
 
 const METERED_API_KEY := "pk_live_89cc9df1d3ec06914ef516c00d16a60eff5c54e8"
 const CHANNEL_PREFIX := "trap-game-"
 const GAME_ID := "trap-lf1"
 const PROTOCOL_VERSION := 2
-const ROOM_ALPHABET := "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+const ROOM_ALPHABET := "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"    # random codes: no 0/O or 1/I
+const CODE_CHARS := "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"  # codes people make up
 const ROOM_CODE_LEN := 6
+const CODE_MIN := 4
+const CODE_MAX := 12
 const FLUSH_INTERVAL := 1.0 / 8.0
 const HELLO_RETRY := 1.0
-const FIND_HOST_TIMEOUT := 20.0
+const FIND_HOST_TIMEOUT := 180.0   # guest: stop looking for the host after this
+const EMPTY_ROOM_HINT := 12.0      # guest: then say that nobody is in the room yet
+const LOST_GRACE := 300.0          # wait this long for a friend whose connection dropped
+const TAKEN_CHECK := 2.0           # host: listen this long for a game already using the code
+const CONNECT_TIMEOUT := 15.0
+const MAX_RETRY_DELAY := 8.0
 const MAX_BATCH := 64
 
 var player_name := ""
@@ -25,20 +40,35 @@ var client_id := ""
 var room := ""
 var status := "Starting..."
 var error := ""
+var error_kind := ""        # "taken": another game already uses this code
 var closed := false
 var partner = null          # {"id", "name", "character"} after the handshake
 var link := "none"          # "none" | "relay"
 var ping_ms := -1
+var lost := false           # the partner's connection dropped; waiting for them
+var offline := false        # our own connection dropped; reconnecting
+var checking := false       # host: making sure nobody else uses the code
+var last_heard := 0.0       # when the partner last sent anything
 
-var _client := MeteredClient.new()
+var _client: MeteredClient
 var _channel := ""
 var _remotes := {}          # metered peer id -> true
-var _partner_peer := ""
+var _partner_peer := ""     # the partner's current connection ("" while lost)
+var _old_partner_peer := "" # host: their connection before ours dropped
 var _out: Array = []
 var _out_keys := {}
 var _incoming: Array = []
-var _joined_at := 0.0
+var _ever_online := false
 var _subscribed := false
+var _looking_since := 0.0   # guest: started looking for the host
+var _seen_anyone := false
+var _code_checked := false
+var _check_until := 0.0
+var _lost_since := 0.0
+var _offline_since := 0.0
+var _retry_at := 0.0
+var _retry_delay := 1.0
+var _welcomed := {}         # peer -> when we last sent them welcome
 var _last_hello := 0.0
 var _last_flush := 0.0
 var _last_ping := 0.0
@@ -54,9 +84,13 @@ static func new_room_code() -> String:
 static func normalize_room_code(text: String) -> String:
 	var out := ""
 	for ch in text.to_upper():
-		if ROOM_ALPHABET.contains(ch):
+		if CODE_CHARS.contains(ch):
 			out += ch
-	return out.substr(0, ROOM_CODE_LEN)
+	return out.substr(0, CODE_MAX)
+
+
+static func valid_room_code(code: String) -> bool:
+	return code.length() >= CODE_MIN and code.length() <= CODE_MAX and normalize_room_code(code) == code
 
 
 func setup(p_name: String, p_character: Dictionary, host: bool, code := "") -> NetSession:
@@ -65,16 +99,27 @@ func setup(p_name: String, p_character: Dictionary, host: bool, code := "") -> N
 	is_host = host
 	client_id = Crypto.new().generate_random_bytes(5).hex_encode()
 	room = normalize_room_code(code)
-	if room.length() != ROOM_CODE_LEN:
+	if not valid_room_code(room):
 		room = new_room_code()
 	_channel = CHANNEL_PREFIX + room.to_lower()
 	status = "Connecting to the online service..."
-	_client.open(METERED_API_KEY)
+	_connect()
 	return self
 
 
 func connected() -> bool:
+	## Playing together right now.
+	return partner != null and _partner_peer != "" and not closed and error == ""
+
+
+func has_partner() -> bool:
+	## Playing together, or waiting for the friend to come back.
 	return partner != null and not closed and error == ""
+
+
+func silent_for() -> float:
+	## Seconds since the friend last sent anything (their app may be in the background).
+	return _now() - last_heard if connected() else 0.0
 
 
 func send(msg: Dictionary, key = null) -> void:
@@ -107,24 +152,51 @@ func close() -> void:
 	queue_free()
 
 
+# ── connection to the service ────────────────────────────────────────────────
+func _connect() -> void:
+	if _client != null:
+		_client.close()
+	_client = MeteredClient.new()
+	_client.open(METERED_API_KEY)
+	_retry_at = _now() + CONNECT_TIMEOUT    # try again if this attempt hangs
+
+
+func _went_offline() -> void:
+	var now := _now()
+	if not offline:
+		offline = true
+		_offline_since = now
+		_retry_delay = 0.25     # first retry right away, then back off
+		_incoming.append({"t": "_offline"})
+	_subscribed = false
+	_remotes.clear()
+	if _partner_peer != "":
+		_old_partner_peer = _partner_peer
+		_lose_partner("Connection lost.")
+	_retry_at = now + _retry_delay
+	_retry_delay = minf(_retry_delay * 2.0, MAX_RETRY_DELAY)
+	_update_status()
+
+
 func _process(_delta: float) -> void:
 	if closed:
 		return
 	for ev in _client.poll():
 		match ev["type"]:
 			"welcome":
+				_ever_online = true
 				_client.subscribe(_channel)
 				_subscribed = true
-				_joined_at = _now()
-				status = "Waiting for a friend to join..." if is_host else "Looking for the host..."
+				_retry_at = 0.0
+				if _looking_since == 0.0:
+					_looking_since = _now()
+				if offline:
+					offline = false
+					_incoming.append({"t": "_online"})
+				_update_status()
 			"presence":
 				if ev["channel"] == _channel:
-					for pid in ev["joined"]:
-						if pid != _client.peer_id and not _remotes.has(pid):
-							_remote_joined(pid)
-					for pid in ev["left"]:
-						if _remotes.has(pid):
-							_remote_left(pid)
+					_on_presence(ev["joined"], ev["left"])
 			"direct":
 				var data = ev["data"]
 				if data is Dictionary and data.has("t"):
@@ -140,22 +212,63 @@ func _process(_delta: float) -> void:
 			"closed":
 				if ev["code"] == 4011:
 					_fail("The online service is busy (message limit reached). Try again later.")
-				elif _client.peer_id == "":
+				elif not _ever_online and not offline:
 					_fail("Could not reach the online service. Check your internet connection.")
 				else:
-					_fail("Lost the connection to the online service.")
+					_went_offline()
+		if closed or error != "":
+			return
 	if closed or error != "":
 		return
 	var now := _now()
-	if _subscribed and not is_host and partner == null:
-		if now - _joined_at > FIND_HOST_TIMEOUT:
-			_fail("No game found with code %s. Check the code and that your friend is hosting." % room)
+	if _retry_at > 0.0 and now >= _retry_at:
+		if not offline:          # the first attempt hung
+			_fail("Could not reach the online service. Check your internet connection.")
 			return
+		_connect()
+	if lost and now - _lost_since > LOST_GRACE:
+		var who: String = partner["name"]
+		if is_host:
+			_drop_partner("%s didn't come back." % who)
+		else:
+			_fail("Lost the connection to %s." % who)
+			return
+	if checking and now > _check_until:
+		checking = false
+		_update_status()
+	if _subscribed and not is_host and _partner_peer == "":
+		if partner == null:
+			if now - _looking_since > FIND_HOST_TIMEOUT:
+				if _seen_anyone:
+					_fail("The host of room %s didn't answer. Ask them to open the game again." % room)
+				else:
+					_fail("No game found with code %s. Check the code and that your friend is hosting." % room)
+				return
+			_update_status()
 		if now - _last_hello > HELLO_RETRY:
 			_last_hello = now
 			for pid in _remotes:
 				_client.send_to(pid, _hello("hello"))
 	_flush(false)
+
+
+func _update_status() -> void:
+	if offline:
+		status = "No connection. Reconnecting to room %s..." % room
+	elif not _subscribed:
+		status = "Connecting to the online service..."
+	elif lost:
+		status = "Waiting for %s to come back..." % partner["name"]
+	elif partner != null:
+		status = "Connected to %s" % partner["name"]
+	elif is_host:
+		status = "Checking the code..." if checking else "Waiting for a friend to join..."
+	elif not _remotes.is_empty():
+		status = "Found the room. Waiting for the host to answer (they may have switched apps)..."
+	elif _now() - _looking_since > EMPTY_ROOM_HINT:
+		status = "Nobody is in room %s yet. Waiting for the host..." % room
+	else:
+		status = "Looking for the host..."
 
 
 func _now() -> float:
@@ -174,22 +287,87 @@ func _hello(kind: String) -> Dictionary:
 		"role": "host" if is_host else "guest", "name": player_name, "character": character, "rtc": false}
 
 
+func _send_welcome(pid: String) -> void:
+	## Once per burst: a guest retries hello every second, and a phone coming back
+	## from the background gets all of those at once.
+	var now := _now()
+	if now - float(_welcomed.get(pid, -10.0)) < 0.5:
+		return
+	_welcomed[pid] = now
+	_client.send_to(pid, _hello("welcome"))
+
+
+# ── who is in the room ───────────────────────────────────────────────────────
+func _on_presence(joined: Array, left: Array) -> void:
+	var others := []
+	for pid in joined:
+		if pid != _client.peer_id and not _remotes.has(pid):
+			others.append(pid)
+	if is_host and not _code_checked:
+		# First look at the room: ask anyone already here whether they are hosting
+		# it too. A host answers room_taken; guests waiting for us ignore it.
+		_code_checked = true
+		if not others.is_empty():
+			checking = true
+			_check_until = _now() + TAKEN_CHECK
+			for pid in others:
+				_client.send_to(pid, {"t": "host_check", "game": GAME_ID, "id": client_id})
+	for pid in others:
+		_remote_joined(pid)
+	for pid in left:
+		if _remotes.has(pid):
+			_remote_left(pid)
+	_update_status()
+
+
 func _remote_joined(pid: String) -> void:
 	_remotes[pid] = true
-	if not is_host and partner == null:
-		status = "Found a player, saying hello..."
+	_seen_anyone = true
+	if is_host and lost and pid == _old_partner_peer:
+		# we reconnected and our friend is still on the same connection
+		_resume(pid)
+		_send_welcome(pid)
+	elif not is_host and _partner_peer == "":
 		_client.send_to(pid, _hello("hello"))
 
 
 func _remote_left(pid: String) -> void:
 	_remotes.erase(pid)
+	_welcomed.erase(pid)
 	if pid == _partner_peer:
-		_drop_partner("Your friend left the game.")
+		_lose_partner("%s lost the connection." % partner["name"])
+
+
+func _lose_partner(reason: String) -> void:
+	if partner == null:
+		return
+	if not lost:
+		lost = true
+		_lost_since = _now()
+		_incoming.append({"t": "_lost", "reason": reason})
+	_partner_peer = ""
+	link = "none"
+	_out.clear(); _out_keys.clear()
+	_update_status()
+
+
+func _resume(pid: String) -> void:
+	_partner_peer = pid
+	_old_partner_peer = ""
+	link = "relay"
+	last_heard = _now()
+	if lost:
+		lost = false
+		_out.clear(); _out_keys.clear()
+		_incoming.append({"t": "_resumed"})
+	_update_status()
 
 
 func _drop_partner(reason: String) -> void:
 	_partner_peer = ""
+	_old_partner_peer = ""
 	partner = null
+	lost = false
 	link = "none"
 	_out.clear(); _out_keys.clear()
 	_incoming.append({"t": "_left", "reason": reason})
@@ -199,14 +377,16 @@ func _drop_partner(reason: String) -> void:
 		_fail(reason)
 
 
+# ── messages ─────────────────────────────────────────────────────────────────
 func _on_data(from: String, data: Dictionary) -> void:
 	var kind := str(data.get("t", ""))
-	if kind in ["hello", "welcome", "room_full", "bad_version"]:
+	if kind in ["hello", "welcome", "room_full", "bad_version", "host_check", "room_taken"]:
 		if _remotes.has(from):
 			_handshake(from, data)
 		return
 	if from != _partner_peer or _partner_peer == "":
 		return
+	last_heard = _now()
 	if kind == "b":
 		_deliver_batch(data.get("m"))
 
@@ -215,28 +395,44 @@ func _handshake(from: String, data: Dictionary) -> void:
 	var kind := str(data.get("t"))
 	if data.get("game") != null and data.get("game") != GAME_ID:
 		return
-	if kind == "hello" and is_host:
+	var gid := str(data.get("id", ""))
+	if kind == "host_check":
+		if is_host and gid != client_id:
+			_client.send_to(from, {"t": "room_taken", "game": GAME_ID, "id": client_id})
+	elif kind == "room_taken":
+		if is_host and partner == null and gid != client_id and _now() < _check_until + 10.0:
+			error_kind = "taken"
+			_fail("Someone else is already using the code %s. Pick a different one." % room)
+	elif kind == "hello" and is_host:
 		if data.get("role") != "guest":
 			return
 		if data.get("v") != PROTOCOL_VERSION:
 			_client.send_to(from, {"t": "bad_version", "v": PROTOCOL_VERSION})
 			return
-		if _partner_peer != "" and from != _partner_peer:
-			_client.send_to(from, {"t": "room_full"})
+		if partner != null and gid == partner["id"]:
+			# our friend again; after a reconnect it can be a new connection
+			if from != _partner_peer:
+				_resume(from)
+			_send_welcome(from)
 			return
-		if _partner_peer == "":
-			_accept(from, data)
-			var ev := {"t": "_joined"}
-			ev.merge(partner)
-			_incoming.append(ev)
-		_client.send_to(from, _hello("welcome"))   # (re)send: the guest retries hello
-	elif kind == "welcome" and not is_host:
-		if data.get("role") != "host" or partner != null:
+		if partner != null:
+			_client.send_to(from, {"t": "room_full"})
 			return
 		_accept(from, data)
 		var ev := {"t": "_joined"}
 		ev.merge(partner)
 		_incoming.append(ev)
+		_send_welcome(from)
+	elif kind == "welcome" and not is_host:
+		if data.get("role") != "host":
+			return
+		if partner == null:
+			_accept(from, data)
+			var ev := {"t": "_joined"}
+			ev.merge(partner)
+			_incoming.append(ev)
+		elif gid == partner["id"] and from != _partner_peer:
+			_resume(from)
 	elif kind == "room_full" and not is_host and partner == null:
 		_fail("That room is full (two players max).")
 	elif kind == "bad_version" and not is_host and partner == null:
@@ -252,7 +448,10 @@ func _accept(from: String, data: Dictionary) -> void:
 		"character": ch if ch is Dictionary else {},
 	}
 	link = "relay"
-	status = "Connected to %s" % partner["name"]
+	lost = false
+	checking = false
+	last_heard = _now()
+	_update_status()
 
 
 func _deliver_batch(msgs) -> void:
@@ -265,10 +464,10 @@ func _deliver_batch(msgs) -> void:
 		var kind = msg.get("t")
 		if kind == "bye":
 			if _partner_peer != "":
-				_drop_partner("Your friend left the game.")
+				_drop_partner("%s left the game." % partner["name"])
 			return
 		if kind == "ping":
-			send({"t": "pong", "ts": msg.get("ts")})
+			send({"t": "pong", "ts": msg.get("ts")}, "pong")
 			continue
 		if kind == "pong":
 			var ts = msg.get("ts")
@@ -287,7 +486,7 @@ func _flush(force: bool) -> void:
 		return
 	if not force and now - _last_ping > 2.5:
 		_last_ping = now
-		send({"t": "ping", "ts": Time.get_unix_time_from_system()})
+		send({"t": "ping", "ts": Time.get_unix_time_from_system()}, "ping")
 	if _out.is_empty():
 		return
 	var n := mini(_out.size(), MAX_BATCH)

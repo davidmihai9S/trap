@@ -39,8 +39,9 @@ upgrades, name).
 
 ## Online co-op
 
-One player picks **HOST ONLINE GAME** and sends the six-character room code; the other
-picks **JOIN ONLINE GAME** and types it in. See [README_MULTIPLAYER.md](README_MULTIPLAYER.md)
+One player picks **HOST ONLINE GAME** and sends the room code (random, or tap **OWN
+CODE** to type your own); the other picks **JOIN ONLINE GAME** and types it in. Phones
+can switch to a chat app to send the code: the game reconnects when you come back. See [README_MULTIPLAYER.md](README_MULTIPLAYER.md)
 for how it works. The Godot and Python versions use the same messages, so they can play
 together.
 

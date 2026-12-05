@@ -26,7 +26,7 @@ func _defaults() -> Dictionary:
 		"schema_version": SCHEMA_VERSION, "player_name": "", "last_character": null,
 		"runs_played": 0, "best_caught": 0, "best_progress": 0, "best_house": 0,
 		"currency": 0, "upgrades": {}, "current_run": null, "last_saved": null,
-		"skip_cutscenes": false,
+		"skip_cutscenes": false, "room_code": "",
 	}
 
 

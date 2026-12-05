@@ -4,7 +4,7 @@ extends RefCounted
 ## Ported from the Python version (trap_legofan_family.py); online messages use the
 ## same tile units so both versions can play together.
 
-const APP_VERSION := "3.0.0"
+const APP_VERSION := "3.1.0"
 
 const TILE := 48
 const COLS := 26
@@ -209,15 +209,16 @@ static func new_family() -> Array:
 	return members
 
 
-static func num(v, default_value: float = 0.0, lo: float = -5.0, hi: float = -1.0) -> float:
-	## Parse a number from the network, rejecting junk and clamping to the map.
+static func num(v, default_value: float = 0.0, lo: float = -5.0, hi: float = NAN) -> float:
+	## Parse a number from the network, rejecting junk and clamping it to lo..hi
+	## (by default to a little around the map).
 	if not (v is float or v is int):
 		return default_value
 	var f := float(v)
 	if is_nan(f) or is_inf(f):
 		return default_value
-	if hi < lo:
-		hi = max(COLS, ROWS) + 5.0
+	if is_nan(hi):
+		hi = maxf(COLS, ROWS) + 5.0
 	return clampf(f, lo, hi)
 
 
