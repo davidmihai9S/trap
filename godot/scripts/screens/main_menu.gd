@@ -26,19 +26,41 @@ func setup(p_name: String, p_char: Dictionary, p_message: String) -> MainMenuScr
 		["2", "HOST ONLINE GAME", "Get a room code to send to a friend"],
 		["3", "JOIN ONLINE GAME", "Enter the room code your friend sent you"],
 		["C", "CHANGE NAME / CHARACTER", "Currently %s as %s" % [player_name, ch["label"]]],
-		["4", "SETTINGS", "Sound, vibration, cutscenes, FPS counter" if Gfx.big_ui else "Sound, cutscenes, FPS counter, fullscreen"],
+		["4", "SETTINGS", _settings_summary()],
 		["ESC", "QUIT", "See you next time"],
 	])
 	actions.append_array(["solo", "host", "join", "profile", "settings", "quit"])
 	return self
 
 
+func _settings_summary() -> String:
+	## The same items as SettingsScreen shows.
+	var parts := ["Sound"]
+	if OS.has_feature("mobile") or Gfx.big_ui:
+		parts.append("vibration")
+	parts.append_array(["cutscenes", "FPS counter"])
+	if not OS.has_feature("mobile"):
+		parts.append("fullscreen")
+	return ", ".join(parts)
+
+
 func _row(i: int) -> Rect2:
 	return Rect2(GameData.WIN_W / 2.0 - 300, 330 + i * 78, 600, 66)
 
 
+var _quit_armed_at := -10000
+
+
 func back() -> void:
-	finish("quit")
+	## Android Back / ESC: quit only when pressed twice, so backing out of other
+	## screens with a few quick presses doesn't close the game.
+	var now := Time.get_ticks_msec()
+	if now - _quit_armed_at < 2000:
+		finish("quit")
+		return
+	_quit_armed_at = now
+	message = "Press %s again to quit." % ("Back" if Gfx.big_ui else "ESC")
+	queue_redraw()
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -50,7 +72,9 @@ func _unhandled_input(event: InputEvent) -> void:
 		KEY_3, KEY_KP_3, KEY_J: choice = actions.find("join")
 		KEY_C: choice = actions.find("profile")
 		KEY_4, KEY_KP_4: choice = actions.find("settings")
-		KEY_ESCAPE: choice = actions.find("quit")
+		KEY_ESCAPE:
+			back()
+			return
 		KEY_DOWN, KEY_S: selected = (selected + 1) % rows.size()
 		KEY_UP, KEY_W: selected = (selected - 1 + rows.size()) % rows.size()
 		KEY_ENTER, KEY_KP_ENTER, KEY_SPACE: choice = selected
@@ -67,6 +91,8 @@ func _unhandled_input(event: InputEvent) -> void:
 
 func _process(delta: float) -> void:
 	tick += delta * 60.0
+	if _quit_armed_at > 0 and Time.get_ticks_msec() - _quit_armed_at > 2000 and message.begins_with("Press "):
+		message = ""   # the "press again to quit" moment has passed
 	queue_redraw()
 
 

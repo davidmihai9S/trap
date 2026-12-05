@@ -23,13 +23,15 @@ func _row(i: int) -> Rect2:
 
 
 func _on(i: int) -> bool:
+	if items[i][0] == "fullscreen":   # the real window mode (it can also change by F11 or the OS)
+		return DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN
 	var v := bool(Save.data.get(items[i][0], false))
 	return not v if items[i][2] else v
 
 
 func _toggle(i: int) -> void:
 	if items[i][0] == "fullscreen":
-		main.set_fullscreen(not bool(Save.data.get("fullscreen", false)))
+		main.set_fullscreen(not _on(i))
 		queue_redraw()
 		return
 	Save.data[items[i][0]] = not bool(Save.data.get(items[i][0], false))
@@ -50,9 +52,10 @@ func _unhandled_input(event: InputEvent) -> void:
 	if k == KEY_ESCAPE or clicked(event, b_back):
 		back()
 		return
-	if k >= KEY_1 and k < KEY_1 + items.size():
-		_toggle(k - KEY_1)
-		return
+	for base in [KEY_1, KEY_KP_1]:
+		if k >= base and k < base + items.size():
+			_toggle(k - base)
+			return
 	for i in items.size():
 		if clicked(event, _row(i)):
 			_toggle(i)

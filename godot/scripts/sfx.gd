@@ -9,6 +9,7 @@ const VOICES := 8
 enum { SQUARE, TRIANGLE, SINE, NOISE }
 
 var streams := {}            # name -> AudioStreamWAV
+var recent: Array = []       # the last sounds played (tests look at it)
 var _players: Array[AudioStreamPlayer] = []
 var _next := 0
 var _thread: Thread
@@ -32,6 +33,9 @@ func _exit_tree() -> void:
 func play(name: String, volume_db := 0.0, pitch := 1.0) -> void:
 	if not Save.data.get("sound", true) or not streams.has(name):
 		return
+	recent.append(name)
+	if recent.size() > 20:
+		recent.pop_front()
 	var p := _players[_next]
 	_next = (_next + 1) % _players.size()
 	p.stream = streams[name]

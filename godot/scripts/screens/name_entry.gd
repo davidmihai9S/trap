@@ -53,12 +53,22 @@ func _submit() -> void:
 	finish(raw)
 
 
+var _quit_armed_at := -10000
+
+
 func back() -> void:
 	if allow_back:
 		DisplayServer.virtual_keyboard_hide()
 		finish(null)
-	else:
+		return
+	# first start: Back closes the game, but only when pressed twice
+	var now := Time.get_ticks_msec()
+	if now - _quit_armed_at < 2000:
 		main.quit()
+		return
+	_quit_armed_at = now
+	error_msg = "Press %s again to quit." % ("Back" if Gfx.big_ui else "ESC")
+	queue_redraw()
 
 
 func _input(event: InputEvent) -> void:

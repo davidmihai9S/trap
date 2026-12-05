@@ -23,8 +23,12 @@ var remote = null                        # the other player (Dictionary) when on
 var stage := "family"
 var house := 1
 var banner_alpha := 1.0   # the objective banner fades while a player is under it
+var banner_under := false
+var solo_run := false     # started as a solo game (not an online game that went solo)
+var owns_continue := false   # this run is the one CONTINUE points at
 var house_serial := 0      # +1 for every house the host starts (restarts too); guests track it
 var world_mismatch_since := 0.0
+var world_seen := false   # guest: had a world update before (sounds only for news)
 var members: Array = []
 var caught := 0
 var progress := 0
@@ -106,12 +110,13 @@ func setup(p_name: String, p_char: Dictionary, p_online: NetSession, dev_skip :=
 	stamina = stamina_cap
 	Save.data["player_name"] = player_name
 	Save.data["last_character"] = player_char.get("label")
-	if start_house > 1 and online == null:   # CONTINUE: same run, from the house reached
+	solo_run = online == null
+	if start_house > 1 and solo_run:   # CONTINUE: same run, from the house reached
 		house = start_house
+		owns_continue = true
 	else:
+		# a new run: the saved CONTINUE stays until this one gets past house 1
 		Save.data["runs_played"] = Save.get_int("runs_played") + 1
-	if online == null:
-		Save.data["solo_house"] = house
 	if dev_skip and is_host:
 		for m in members:
 			m["caught"] = true
@@ -290,8 +295,9 @@ func _world_msg() -> Dictionary:
 func _start_house(index: int, announce := "") -> void:
 	house = maxi(1, index)
 	house_serial += 1
-	if online == null:
+	if solo_run and house >= 2:
 		Save.data["solo_house"] = house   # CONTINUE starts here
+		owns_continue = true
 	members = D.new_family()
 	stage = "family"
 	lf1 = null; lf1_hp = 0
@@ -305,7 +311,7 @@ func _start_house(index: int, announce := "") -> void:
 	_save_run("new_house", true)
 
 
-func _enter_stage(new_stage: String, broadcast := true) -> void:
+func _enter_stage(new_stage: String, broadcast := true, quiet := false) -> void:
 	if new_stage == stage:
 		return
 	var old := stage
@@ -317,16 +323,20 @@ func _enter_stage(new_stage: String, broadcast := true) -> void:
 	match new_stage:
 		"escape":
 			_say("Run for the front door!", 3.0)
-			Sfx.play("alert")
+			if not quiet:
+				Sfx.play("alert")
 		"outside":
 			_say("You made it outside!", 2.0)
 			outside_timer = 0.0
-			Sfx.play("door")
+			if not quiet:
+				Sfx.play("door")
 		"boss":
 			_say("LF1 is coming!", 2.0)
-			Sfx.play("boss"); Sfx.buzz(80)
+			if not quiet:
+				Sfx.play("boss"); Sfx.buzz(80)
 		"postboss":
-			Sfx.play("win"); Sfx.buzz(150)
+			if not quiet:
+				Sfx.play("win"); Sfx.buzz(150)
 			lf1 = null
 			if down or hp <= 0:
 				down = false; hp = 2
@@ -377,7 +387,7 @@ func _apply_house(msg: Dictionary) -> void:
 		lf1 = null
 		stage = "family"
 	if st != stage:
-		_enter_stage(st, false)
+		_enter_stage(st, false, fresh)   # quiet while catching up (joining mid-game)
 	if stage == "family" and down:   # knocked down in a run the host has since restarted
 		down = false; hp = D.PLAYER_HP_MAX
 	_recount()
@@ -438,11 +448,13 @@ func _apply_world(msg: Dictionary) -> void:
 	var l := bool(msg.get("l", 0))
 	if l and not lose:
 		lose = true
-		Sfx.play("lose"); Sfx.buzz(200)
+		if world_seen:
+			Sfx.play("lose"); Sfx.buzz(200)
 		loss_msg = str(msg.get("lm", "The trap has failed.")).substr(0, 80)
 		in_shop = false
 	elif not l and lose:
 		lose = false
+	world_seen = true
 
 
 func _become_solo(reason: String) -> void:
@@ -532,7 +544,7 @@ func _set_lose(msg: String) -> void:
 	if not lose:
 		Sfx.play("lose"); Sfx.buzz(200)
 	lose = true; loss_msg = msg; in_shop = false
-	if online == null:
+	if solo_run and owns_continue:
 		Save.data["solo_house"] = 0   # the run is over: nothing to continue
 	_save_run("lose", true)
 
@@ -638,7 +650,8 @@ func _local_hurt_check(dt: float) -> void:
 		if hp > 0:
 			Sfx.play("hurt"); Sfx.buzz(120)
 		else:
-			Sfx.play("down"); Sfx.buzz(350)
+			if online != null or remote != null:   # solo: game over follows, with its own sound
+				Sfx.play("down"); Sfx.buzz(350)
 		if hp <= 0:
 			hp = 0
 			if online == null and remote == null:
@@ -839,6 +852,8 @@ func _tick(delta: float) -> void:
 	if online != null and not is_instance_valid(online):   # closed while quitting
 		online = null
 	var dt := minf(0.1, delta)
+	# the objective banner fades (about 0.3 s) while a player is under it, at any frame rate
+	banner_alpha = lerpf(banner_alpha, 0.22 if banner_under else 1.0, 1.0 - exp(-8.0 * dt))
 	var fs := dt * 60.0     # the PC version's speeds are per 60 fps frame
 	tick += fs
 	var simulate := not (paused and online == null)
@@ -1433,11 +1448,7 @@ func _draw_stage_banner(ci: CanvasItem) -> void:
 	var box := Rect2(D.WIN_W / 2 - bw / 2, HUD + 6, bw, bh)
 	# The banner covers the top rows of the map, where everyone starts: fade it out
 	# while a player is underneath so they stay visible.
-	var area := Rect2(box.position.x - 24, box.position.y - 24, box.size.x + 48, box.size.y + 90)
-	var under := area.has_point(Vector2(vx * T + T / 2, vy * T + HUD + T / 2))
-	if remote != null and remote["seen"]:
-		under = under or area.has_point(Vector2(remote["vx"] * T + T / 2, remote["vy"] * T + HUD + T / 2))
-	banner_alpha = lerpf(banner_alpha, 0.22 if under else 1.0, 0.12)
+	banner_under = _under_banner(box)   # banner_alpha follows it in _tick
 	var a := banner_alpha
 	var pulse := 170 + int(50 * (0.5 + 0.5 * sin(tick * 0.12)))
 	Gfx.rrect(ci, box, Color(12 / 255.0, 10 / 255.0, 18 / 255.0, 170 / 255.0 * a), 12)
@@ -1450,6 +1461,13 @@ func _draw_stage_banner(ci: CanvasItem) -> void:
 		var ma := maxf(a, 0.55)   # messages ("LF1 hit you!") matter more: fade less
 		ci.draw_rect(Rect2(D.WIN_W / 2 - ms.x / 2 - 12, y, ms.x + 24, ms.y + 10), Color(10 / 255.0, 8 / 255.0, 16 / 255.0, 190 / 255.0 * ma))
 		Gfx.text_center(ci, stage_msg, D.WIN_W / 2, y + 5, Gfx.S_MED, Gfx.col([255, 230, 160], 255 * ma))
+
+
+func _under_banner(box: Rect2) -> bool:
+	var area := Rect2(box.position.x - 24, box.position.y - 24, box.size.x + 48, box.size.y + 90)
+	if area.has_point(Vector2(vx * T + T / 2, vy * T + HUD + T / 2)):
+		return true
+	return remote != null and remote["seen"] and area.has_point(Vector2(remote["vx"] * T + T / 2, remote["vy"] * T + HUD + T / 2))
 
 
 func _draw_final_hint(ci: CanvasItem) -> void:

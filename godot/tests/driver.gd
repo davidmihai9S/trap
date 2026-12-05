@@ -16,6 +16,8 @@ var last_stage := ""
 var stop_house := 3
 var max_seconds := 240.0
 var result := "running"
+const SETTING_KEYS := ["sound", "vibration", "show_fps", "skip_cutscenes", "fullscreen"]
+var saved_settings := {}
 
 
 func _ready() -> void:
@@ -34,6 +36,8 @@ func _ready() -> void:
 	# fresh profile so the name/character screens show
 	Save.data["player_name"] = "" if mode in ["full", "monkey"] else ("HostBot" if mode in ["host", "host2", "mhost"] else ("GuestBot" if mode == "guest" else "Phone"))
 	Save.data["last_character"] = null if mode == "full" else ("Woman 2" if mode == "guest" else "Guy 1")
+	for k in SETTING_KEYS:   # tests must not leave the player's settings changed
+		saved_settings[k] = Save.data.get(k)
 	Save.data["room_code"] = ""
 	Save.data["solo_house"] = int(OS.get_environment("TEST_SOLO_HOUSE")) if OS.get_environment("TEST_SOLO_HOUSE") != "" else 0
 	Save.data["skip_cutscenes"] = mode != "full"
@@ -118,6 +122,9 @@ func finish(res: String) -> void:
 	result = res
 	tlog("RESULT " + res)
 	main._close_sessions()   # like quitting from the menu: the friend is told we left
+	for k in saved_settings:
+		Save.data[k] = saved_settings[k]
+	Save.write()
 	await wait_frames(2)
 	get_tree().quit(0 if res.begins_with("ok") else 1)
 
@@ -676,6 +683,15 @@ func _unit() -> void:
 		w.save_to_wav(out_dir.path_join("sfx_" + name + ".wav"))
 		Sfx.play(name)
 	check(peak_ok, "every sound has a sensible length and loudness, without clipping")
+	# --- Back on the main menu quits only when pressed twice ---
+	var m2: MainMenuScreen = MainMenuScreen.new().setup("Tester", GameData.PLAYER_CHARS[0], "")
+	var quit_choice = [null]
+	m2.done.connect(func(r): quit_choice[0] = r)
+	m2.back()
+	check(not m2.finished and m2.message.begins_with("Press"), "one Back on the main menu asks to press again (%s)" % m2.message)
+	m2.back()
+	check(m2.finished and quit_choice[0] == "quit", "a second Back quits")
+	m2.free()
 	# --- settings screen ---
 	var was_sound: bool = Save.data.get("sound", true)
 	key(KEY_4)
@@ -751,6 +767,17 @@ func _unit() -> void:
 		"a lost house message is rebuilt from world updates")
 	g._apply_world({"t": "w", "h": g.house, "n": g.house_serial, "s": "escape", "l": 0, "lm": "", "m": wrows, "b": null})
 	check(is_equal_approx(g.members[0]["x"], 5.0), "world updates for the current house apply (positions on the map)")
+	# --- a joining guest catching up hears nothing; a stage change it sees is heard ---
+	var snd_was: bool = Save.data.get("sound", true)
+	Save.data["sound"] = true
+	Sfx.recent.clear()
+	g.synced = false
+	g._apply_house({"t": "house", "h": g.house + 1, "n": g.house_serial + 1, "reset": true, "s": "boss", "m": _house_rows(g)})
+	check(not "boss" in Sfx.recent and g.stage == "boss", "catching up on a game in the boss stage plays no boss sound (%s)" % [Sfx.recent])
+	Sfx.recent.clear()
+	g._apply_house({"t": "house", "h": g.house, "n": g.house_serial, "reset": false, "s": "postboss", "m": _house_rows(g)})
+	check("win" in Sfx.recent, "a stage change while playing is heard (%s)" % [Sfx.recent])
+	Save.data["sound"] = snd_was
 	# --- host side: a friend who is not reaching us is not a player ---
 	g.is_host = true
 	var ns := _fake_session(true)
@@ -791,6 +818,20 @@ func _unit() -> void:
 	var fitted := Gfx.fit(long_name, Gfx.S_SMALL, 200)
 	check(fitted.ends_with("…") and Gfx.text_size(fitted, Gfx.S_SMALL).x <= 200 and Gfx.fit("Bob", Gfx.S_SMALL, 200) == "Bob",
 		"long text is shortened to fit")
+	# --- an online game that drops to solo leaves the solo CONTINUE alone ---
+	Save.data["solo_house"] = 5
+	var on := _fake_session(true)
+	g.online = on
+	g.solo_run = false
+	g.owns_continue = false
+	g.online = null           # what _become_solo does (without closing a real session)
+	g._start_house(3)
+	check(Save.get_int("solo_house") == 5, "a former online game reaching a new house keeps the solo CONTINUE")
+	g._set_lose("test")
+	check(Save.get_int("solo_house") == 5, "and losing it does not erase the solo CONTINUE")
+	g.lose = false
+	on.free()
+	Save.data["solo_house"] = 0
 	# --- session rules ---
 	var s2 := _fake_session(true)
 	s2._resume("peer2")
@@ -829,6 +870,15 @@ func _continue() -> void:
 	## Run with TEST_SOLO_HOUSE=3: CONTINUE must be offered and start House 3;
 	## losing must take it away again.
 	var mm: MainMenuScreen = await wait_for(MainMenuScreen)
+	await wait_frames(5)
+	key(KEY_1)                                   # PLAY SOLO: a new run...
+	var g0: GameScreen = await wait_for(GameScreen)
+	await wait_frames(5)
+	check(Save.get_int("solo_house") == 3, "starting a new run keeps CONTINUE until it gets past house 1")
+	g0._set_lose("test loss")
+	check(Save.get_int("solo_house") == 3, "losing that new run in house 1 keeps the old CONTINUE")
+	g0._leave_to_menu()
+	mm = await wait_for(MainMenuScreen)
 	await wait_frames(5)
 	await shot("continue_menu")
 	var idx := mm.actions.find("continue")
