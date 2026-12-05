@@ -4,7 +4,7 @@ extends RefCounted
 ## Ported from the Python version (trap_legofan_family.py); online messages use the
 ## same tile units so both versions can play together.
 
-const APP_VERSION := "3.1.1"
+const APP_VERSION := "3.2.0"
 
 const TILE := 48
 const COLS := 26
