@@ -1,6 +1,6 @@
 class_name MainMenuScreen
 extends Screen
-## Returns "continue", "solo", "host", "join", "profile" or "quit".
+## Returns "continue", "solo", "host", "join", "profile", "settings" or "quit".
 
 var player_name := ""
 var ch := {}
@@ -26,9 +26,10 @@ func setup(p_name: String, p_char: Dictionary, p_message: String) -> MainMenuScr
 		["2", "HOST ONLINE GAME", "Get a room code to send to a friend"],
 		["3", "JOIN ONLINE GAME", "Enter the room code your friend sent you"],
 		["C", "CHANGE NAME / CHARACTER", "Currently %s as %s" % [player_name, ch["label"]]],
+		["4", "SETTINGS", "Sound, vibration, cutscenes, FPS counter"],
 		["ESC", "QUIT", "See you next time"],
 	])
-	actions.append_array(["solo", "host", "join", "profile", "quit"])
+	actions.append_array(["solo", "host", "join", "profile", "settings", "quit"])
 	return self
 
 
@@ -48,6 +49,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		KEY_2, KEY_KP_2, KEY_H: choice = actions.find("host")
 		KEY_3, KEY_KP_3, KEY_J: choice = actions.find("join")
 		KEY_C: choice = actions.find("profile")
+		KEY_4, KEY_KP_4: choice = actions.find("settings")
 		KEY_ESCAPE: choice = actions.find("quit")
 		KEY_DOWN, KEY_S: selected = (selected + 1) % rows.size()
 		KEY_UP, KEY_W: selected = (selected - 1 + rows.size()) % rows.size()

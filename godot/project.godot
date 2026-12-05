@@ -17,6 +17,7 @@ boot_splash/show_image=false
 [autoload]
 
 Save="*res://scripts/save.gd"
+Sfx="*res://scripts/sfx.gd"
 
 [debug]
 

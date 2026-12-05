@@ -28,6 +28,7 @@ func _defaults() -> Dictionary:
 		"currency": 0, "upgrades": {}, "current_run": null, "last_saved": null,
 		"skip_cutscenes": false, "room_code": "",
 		"solo_house": 0,   # house reached in the current solo run, for CONTINUE (0: none)
+		"sound": true, "vibration": true, "show_fps": false,
 	}
 
 

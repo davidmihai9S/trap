@@ -106,6 +106,9 @@ func _run() -> void:
 		if choice == "quit":
 			quit()
 			return
+		if choice == "settings":
+			await show_screen(SettingsScreen.new()).done
+			continue
 		if choice == "profile":
 			var new_name = await show_screen(NameEntryScreen.new().setup(player_name, true)).done
 			if new_name == null:

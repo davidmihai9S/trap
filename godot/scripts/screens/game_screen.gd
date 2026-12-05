@@ -300,6 +300,7 @@ func _start_house(index: int, announce := "") -> void:
 	_reset_player()
 	_recount()
 	_say(announce if announce != "" else "House %d: trap the family!" % house, 2.5)
+	Sfx.play("house")
 	_net_send(_house_msg(true))
 	_save_run("new_house", true)
 
@@ -314,12 +315,18 @@ func _enter_stage(new_stage: String, broadcast := true) -> void:
 		px = D.EXIT_CELL.x + (0.0 if is_host else 1.0); py = 16.4
 		vx = px; vy = py
 	match new_stage:
-		"escape": _say("Run for the front door!", 3.0)
+		"escape":
+			_say("Run for the front door!", 3.0)
+			Sfx.play("alert")
 		"outside":
 			_say("You made it outside!", 2.0)
 			outside_timer = 0.0
-		"boss": _say("LF1 is coming!", 2.0)
+			Sfx.play("door")
+		"boss":
+			_say("LF1 is coming!", 2.0)
+			Sfx.play("boss"); Sfx.buzz(80)
 		"postboss":
+			Sfx.play("win"); Sfx.buzz(150)
 			lf1 = null
 			if down or hp <= 0:
 				down = false; hp = 2
@@ -376,6 +383,7 @@ func _apply_house(msg: Dictionary) -> void:
 	_recount()
 	if fresh:
 		_say("House %d: trap the family!" % house, 2.5)
+		Sfx.play("house")
 	synced = true
 
 
@@ -430,6 +438,7 @@ func _apply_world(msg: Dictionary) -> void:
 	var l := bool(msg.get("l", 0))
 	if l and not lose:
 		lose = true
+		Sfx.play("lose"); Sfx.buzz(200)
 		loss_msg = str(msg.get("lm", "The trap has failed.")).substr(0, 80)
 		in_shop = false
 	elif not l and lose:
@@ -452,6 +461,7 @@ func _become_solo(reason: String) -> void:
 func _trap_member(m: Dictionary, by_me: bool) -> void:
 	m["caught"] = true
 	_recount()
+	Sfx.play("catch"); Sfx.buzz(30)
 	_spawn_particles(m["x"], m["y"], m["col"])
 	_shake(3, 8)
 	var who = player_name if by_me else (partner_name() if partner_name() != null else "Your friend")
@@ -481,6 +491,7 @@ func _damage_lf1(amount: int, by_me: bool) -> void:
 	if lf1 == null or lf1_hp <= 0:
 		return
 	lf1_hp = maxi(0, lf1_hp - amount)
+	Sfx.play("hit"); Sfx.buzz(25)
 	var who = "You" if by_me else (partner_name() if partner_name() != null else "Your friend")
 	_say("%s hit LF1 for %d!" % [who, amount], 1.2)
 	_shake(3, 6)
@@ -518,6 +529,8 @@ func _request_action(action: String) -> void:
 
 
 func _set_lose(msg: String) -> void:
+	if not lose:
+		Sfx.play("lose"); Sfx.buzz(200)
 	lose = true; loss_msg = msg; in_shop = false
 	if online == null:
 		Save.data["solo_house"] = 0   # the run is over: nothing to continue
@@ -622,6 +635,10 @@ func _local_hurt_check(dt: float) -> void:
 		hurt_cd = 1.15
 		_shake(4, 10)
 		_say("LF1 hit you!", 1.1)
+		if hp > 0:
+			Sfx.play("hurt"); Sfx.buzz(120)
+		else:
+			Sfx.play("down"); Sfx.buzz(350)
 		if hp <= 0:
 			hp = 0
 			if online == null and remote == null:
@@ -644,6 +661,7 @@ func _buy_upgrade(key: String, label: String) -> void:
 		save_msg = "Not enough coins."; save_msg_timer = 1.5
 		return
 	currency -= cost
+	Sfx.play("buy")
 	upgrades[key] = int(upgrades.get(key, 0)) + 1
 	_recompute_stats()
 	_save_run("buy_" + key, true)
@@ -663,6 +681,7 @@ func _sell_caught_family() -> void:
 		value += int(m.get("sell_value", D.PER_CATCH))
 		m["sold"] = true
 	currency += value
+	Sfx.play("coins")
 	_save_run("sell_family", true)
 	save_msg = "Sold %d family for %d coins." % [sold.size(), value]; save_msg_timer = 2.0
 
@@ -771,6 +790,8 @@ func _on_click(hit: String) -> void:
 				_save_run("manual"); _popup("Game saved.", 1.5)
 			"p_cut":
 				Save.data["skip_cutscenes"] = not Save.data.get("skip_cutscenes", false); Save.write()
+			"p_sound":
+				Save.data["sound"] = not Save.data.get("sound", true); Save.write()
 			"p_defeat":
 				if not lose:
 					paused = false
@@ -1063,6 +1084,7 @@ func _network_in() -> void:
 				"x": -5.0, "y": -5.0, "vx": -5.0, "vy": -5.0, "face": 1, "moving": false,
 				"hp": D.PLAYER_HP_MAX, "down": false, "shop": false, "seen": false}
 			_popup("%s joined!" % remote["name"], 2.5)
+			Sfx.play("join")
 			if is_host:
 				_net_send(_house_msg(false))
 				_net_send(_world_msg(), "w")
@@ -1079,6 +1101,7 @@ func _network_in() -> void:
 			if remote != null and not online.offline:
 				_popup("%s Waiting for them to come back." % msg.get("reason", "Your friend lost the connection."), 3.0)
 		elif t == "_resumed":
+			Sfx.play("join")
 			if remote != null:
 				_popup("%s is back!" % remote["name"] if is_host else "Reconnected to %s!" % remote["name"], 2.5)
 			if is_host:   # they may have missed a stage or a new house
@@ -1116,11 +1139,13 @@ func _network_in() -> void:
 					if m["id"] == msg.get("mid"):
 						m["caught"] = true
 						_recount()
+						Sfx.play("catch"); Sfx.buzz(30)
 						_spawn_particles(m["x"], m["y"], m["col"]); _shake(3, 8)
 						_popup("%s trapped %s!" % [by, m["name"]], 3.0)
 						break
 			elif k == "boss_hit":
 				_say("%s hit LF1 for %d!" % [by, int(D.num(msg.get("dmg"), 1, 0, 99))], 1.2)
+				Sfx.play("hit"); Sfx.buzz(25)
 				_shake(3, 6)
 		elif is_host and remote != null:
 			if t == "claim":
@@ -1295,6 +1320,8 @@ func _draw_hud_layer(ci: CanvasItem) -> void:
 	if popup_msg != "" and popup_timer > 0:
 		_draw_popup(ci, popup_msg, minf(1.0, popup_timer / 0.5))
 	_draw_online_badge(ci)
+	if Save.data.get("show_fps", false):
+		Gfx.text_right(ci, "%d FPS" % Engine.get_frames_per_second(), D.WIN_W - 12, HUD + 8, Gfx.S_SMALL, Gfx.col([140, 230, 140]))
 	if not synced:
 		_center_overlay(ci, [[Gfx.S_BIG, "Syncing with the host...", D.C_YELLOW, 40]], 120)
 	if in_shop:
@@ -1549,6 +1576,7 @@ func _draw_pause(ci: CanvasItem) -> void:
 		["p_resume", "RESUME" + (" (ESC)" if kb else ""), true],
 		["p_save", "SAVE NOW", false],
 		["p_cut", "CUTSCENES: " + ("OFF" if Save.data.get("skip_cutscenes", false) else "ON") + (" (C)" if kb else ""), false],
+		["p_sound", "SOUND: " + ("ON" if Save.data.get("sound", true) else "OFF"), false],
 	]
 	if not lose:
 		items.append(["p_defeat", "GIVE UP THIS RUN", false])

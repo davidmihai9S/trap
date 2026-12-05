@@ -656,6 +656,39 @@ func _house_rows(g: GameScreen) -> Array:
 
 func _unit() -> void:
 	var mm: MainMenuScreen = await wait_for(MainMenuScreen)
+	# --- sounds: built in the background at start ---
+	var until := Time.get_ticks_msec() + 8000
+	while Sfx.streams.size() < 13 and Time.get_ticks_msec() < until:
+		await get_tree().process_frame
+	check(Sfx.streams.size() == 13, "all 13 sounds are built (%d)" % Sfx.streams.size())
+	var peak_ok := true
+	for name in Sfx.streams:
+		var w: AudioStreamWAV = Sfx.streams[name]
+		var peak := 0
+		for i in range(0, w.data.size(), 2):
+			peak = maxi(peak, absi(w.data.decode_s16(i)))
+		if w.data.size() < 1000 or peak < 2000 or peak > 32000:
+			peak_ok = false
+			tlog("sound %s: %d bytes, peak %d" % [name, w.data.size(), peak])
+		w.save_to_wav(out_dir.path_join("sfx_" + name + ".wav"))
+		Sfx.play(name)
+	check(peak_ok, "every sound has a sensible length and loudness, without clipping")
+	# --- settings screen ---
+	var was_sound: bool = Save.data.get("sound", true)
+	key(KEY_4)
+	var st: SettingsScreen = await wait_for(SettingsScreen)
+	await wait_frames(3)
+	click(st._row(0).get_center())
+	await wait_frames(3)
+	check(Save.data.get("sound", true) != was_sound, "tapping SOUND EFFECTS switches it")
+	await shot("settings")
+	click(st._row(0).get_center())
+	await wait_frames(2)
+	check(Save.data.get("sound", true) == was_sound, "tapping again switches it back")
+	key(KEY_ESCAPE)
+	mm = await wait_for(MainMenuScreen)
+	check(mm != null, "BACK returns to the main menu")
+	await wait_frames(3)
 	click(mm._row(mm.actions.find("solo")).get_center())          # solo game to get a GameScreen
 	var g: GameScreen = await wait_for(GameScreen)
 	await wait_frames(5)
