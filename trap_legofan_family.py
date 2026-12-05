@@ -25,8 +25,8 @@ if IS_ANDROID:
     except Exception:
         pass
 from p2p_client import (
-    P2PSession, normalize_room_code, clipboard_copy, clipboard_paste,
-    online_available, SDK_ERROR, ROOM_CODE_LEN,
+    P2PSession, normalize_room_code, valid_room_code, clipboard_copy, clipboard_paste,
+    online_available, SDK_ERROR, CODE_MIN, CODE_MAX,
 )
 
 APP_VERSION = "2.1.2"
@@ -1446,9 +1446,7 @@ def join_screen(player_name, player_char):
     """Ask for a room code and connect. Returns (session, None) or (None, message)."""
     code = ""; tick = 0; error = ""
     top = 40 if BIG_UI else 150   # keep clear of the phone keyboard
-    slot_w, gap = (76, 14) if BIG_UI else (64, 12)
-    x0 = WIN_W // 2 - (ROOM_CODE_LEN * slot_w + (ROOM_CODE_LEN - 1) * gap) // 2
-    slots = pygame.Rect(x0, top + 110, ROOM_CODE_LEN * slot_w + (ROOM_CODE_LEN - 1) * gap, 84)
+    slots = pygame.Rect(WIN_W // 2 - 320, top + 110, 640, 100 if BIG_UI else 84)   # the code box
     b_back, b_paste, b_join = button_row(["BACK", "PASTE", "JOIN"], slots.bottom + 70)
     show_keyboard(slots)
     while True:
@@ -1478,23 +1476,23 @@ def join_screen(player_name, player_char):
             if typed:
                 code = normalize_room_code(code + typed); error = ""
         if submit:
-            if len(code) != ROOM_CODE_LEN:
-                error = f"Room codes have {ROOM_CODE_LEN} characters."
+            if not valid_room_code(code):
+                error = f"Room codes have {CODE_MIN} to {CODE_MAX} letters or numbers."
             else:
                 hide_keyboard()
                 break
         screen.blit(MENU_BG, (0, 0))
         blit_center(text(FNT_BIG, "JOIN ONLINE GAME", C_YELLOW), top)
         blit_center(text(FNT_HUD, "Type the room code your friend sent you:", C_WHITE), top + 62)
-        for i in range(ROOM_CODE_LEN):
-            r = pygame.Rect(x0 + i * (slot_w + gap), slots.y, slot_w, 84)
-            active = i == len(code) and (tick // 30) % 2 == 0
-            pygame.draw.rect(screen, (22, 20, 40), r, border_radius=10)
-            pygame.draw.rect(screen, C_YELLOW if (i < len(code) or active) else (70, 64, 96), r, 2, border_radius=10)
-            if i < len(code):
-                ch = FNT_HUGE.render(code[i], True, C_WHITE)
-                screen.blit(ch, (r.centerx - ch.get_width() // 2, r.centery - ch.get_height() // 2))
-        hint = "Tap the boxes to type" if TOUCH.enabled else "CTRL+V paste    ENTER join    ESC back"
+        pygame.draw.rect(screen, (22, 20, 40), slots, border_radius=10)
+        pygame.draw.rect(screen, C_YELLOW, slots, 2, border_radius=10)
+        shown = FNT_HUGE.render(code, True, C_WHITE) if code else FNT_HUGE.render("CODE", True, (70, 64, 96))
+        sx = slots.centerx - shown.get_width() // 2
+        screen.blit(shown, (sx, slots.centery - shown.get_height() // 2))
+        if (tick // 30) % 2 == 0:   # caret
+            cx = sx + (shown.get_width() if code else 0) + 4
+            pygame.draw.line(screen, C_YELLOW, (cx, slots.y + 14), (cx, slots.bottom - 14), 3)
+        hint = "Tap the box to type" if TOUCH.enabled else "CTRL+V paste    ENTER join    ESC back"
         blit_center(text(FNT_SMALL, hint, (150, 150, 175)), slots.bottom + 12)
         if error:
             blit_center(text(FNT_SMALL, error, C_RED), slots.bottom + 36)

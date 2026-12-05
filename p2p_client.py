@@ -30,8 +30,10 @@ METERED_API_KEY = "pk_live_89cc9df1d3ec06914ef516c00d16a60eff5c54e8"
 CHANNEL_PREFIX = "trap-game-"
 GAME_ID = "trap-lf1"
 PROTOCOL_VERSION = 2
-ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # random codes: no 0/O or 1/I
 ROOM_CODE_LEN = 6
+CODE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"  # codes hosts make up (Godot version)
+CODE_MIN, CODE_MAX = 4, 12
 
 # Send pacing. Direct WebRTC is cheap; the Metered relay is rate limited, so batch
 # harder while we are on it.
@@ -93,7 +95,11 @@ def new_room_code():
 
 
 def normalize_room_code(text):
-    return "".join(ch for ch in str(text or "").upper() if ch in ROOM_ALPHABET)[:ROOM_CODE_LEN]
+    return "".join(ch for ch in str(text or "").upper() if ch in CODE_CHARS)[:CODE_MAX]
+
+
+def valid_room_code(code):
+    return CODE_MIN <= len(code) <= CODE_MAX and normalize_room_code(code) == code
 
 
 def _scrap_ready():
@@ -154,7 +160,8 @@ class P2PSession:
         self.character = dict(character or {})
         self.is_host = bool(host)
         self.client_id = uuid.uuid4().hex[:10]
-        self.room = normalize_room_code(room) or new_room_code()
+        code = normalize_room_code(room)
+        self.room = code if valid_room_code(code) else new_room_code()
         self.status = "Starting..."
         self.error = ""
         self.closed = False

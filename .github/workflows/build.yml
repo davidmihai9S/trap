@@ -81,17 +81,19 @@ jobs:
       - name: Import project
         run: $GODOT --headless --path godot --import
 
-      - name: Play-through tests (menus, two houses, touch controls)
+      - name: Play-through tests (menus, two houses, touch controls, online sync rules)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq xvfb libgl1-mesa-dri > /dev/null
+          xvfb-run -a $GODOT --path godot --rendering-driver opengl3 --resolution 1248x1024 -- --test=unit 2>&1 | tee unit.log
+          grep -q "RESULT ok unit" unit.log
           xvfb-run -a -s "-screen 0 1600x1200x24" $GODOT --path godot --rendering-driver opengl3 \
             --resolution 1248x1024 -- --test=full 2>&1 | tee full.log
           grep -q "RESULT ok" full.log
           TRAP_TOUCH=1 xvfb-run -a -s "-screen 0 2400x1080x24" $GODOT --path godot --rendering-driver opengl3 \
             --resolution 2400x1080 -- --test=touch 2>&1 | tee touch.log
           grep -q "RESULT ok" touch.log
-          ! grep -q "SCRIPT ERROR" full.log touch.log
+          ! grep -q "SCRIPT ERROR" unit.log full.log touch.log
 
       - name: Export Windows and Android
         run: |

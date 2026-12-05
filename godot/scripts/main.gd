@@ -88,8 +88,14 @@ func _run() -> void:
 	var player_name := str(Save.data.get("player_name", "")).strip_edges().substr(0, 20)
 	var ch := GameData.find_char(Save.data.get("last_character"))
 	if player_name.length() < 2 or ch.is_empty():
-		player_name = await show_screen(NameEntryScreen.new().setup(player_name, false)).done
-		ch = await show_screen(CharSelectScreen.new().setup(player_name, ch.get("label", ""), false)).done
+		# first start: name, then character; BACK on the character screen returns
+		# to the name (Back on the name screen closes the app)
+		while true:
+			player_name = await show_screen(NameEntryScreen.new().setup(player_name, false)).done
+			var picked = await show_screen(CharSelectScreen.new().setup(player_name, ch.get("label", ""), true)).done
+			if picked != null:
+				ch = picked
+				break
 	Save.data["player_name"] = player_name
 	Save.data["last_character"] = ch["label"]
 	Save.write()

@@ -2,7 +2,9 @@ extends Node
 ## Automated play-through used for testing (not part of the exported game).
 ## Run:  godot --path godot -- --test=MODE   with TEST_OUT=<folder for screenshots>
 ## Modes: full (menus + solo bot to house 3), touch (phone controls), host, guest,
-## host2 (hosts with TEST_CODE while another host has it: must be refused).
+## host2 (hosts with TEST_CODE while another host has it: must be refused),
+## monkey (random input on every screen for TEST_MAX_SECONDS; look for SCRIPT ERROR),
+## unit (online sync and session rules, driven directly with crafted messages).
 
 var mode := ""
 var main: Node
@@ -30,7 +32,7 @@ func _ready() -> void:
 		max_seconds = float(OS.get_environment("TEST_MAX_SECONDS"))
 	t0 = Time.get_ticks_msec() / 1000.0
 	# fresh profile so the name/character screens show
-	Save.data["player_name"] = "" if mode == "full" else ("HostBot" if mode in ["host", "host2"] else ("GuestBot" if mode == "guest" else "Phone"))
+	Save.data["player_name"] = "" if mode in ["full", "monkey"] else ("HostBot" if mode in ["host", "host2"] else ("GuestBot" if mode == "guest" else "Phone"))
 	Save.data["last_character"] = null if mode == "full" else ("Woman 2" if mode == "guest" else "Guy 1")
 	Save.data["room_code"] = ""
 	Save.data["skip_cutscenes"] = mode != "full"
@@ -135,6 +137,8 @@ func _run() -> void:
 		"touch": await _touch()
 		"host": await _host()
 		"host2": await _host_taken()
+		"monkey": await _monkey()
+		"unit": await _unit()
 		"guest": await _guest()
 		_: finish("unknown mode " + mode)
 
@@ -462,3 +466,278 @@ func _guest() -> void:
 			tlog("GUEST STATUS " + last)
 		await wait_frames(10)
 	await _play_bot()
+
+
+# ── monkey: random input everywhere ──────────────────────────────────────────
+var rng := RandomNumberGenerator.new()
+const MONKEY_KEYS := [KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_W, KEY_A, KEY_S, KEY_D, KEY_E, KEY_SPACE,
+	KEY_ESCAPE, KEY_ENTER, KEY_1, KEY_2, KEY_3, KEY_4, KEY_C, KEY_M, KEY_R, KEY_O, KEY_BACKSPACE, KEY_SHIFT,
+	KEY_X, KEY_Z, KEY_H, KEY_J, KEY_TAB, KEY_V]
+
+
+func key_event(code: int, pressed: bool, unicode := 0, ctrl := false) -> void:
+	var ev := InputEventKey.new()
+	ev.keycode = code
+	ev.physical_keycode = code
+	ev.unicode = unicode
+	ev.pressed = pressed
+	ev.ctrl_pressed = ctrl
+	Input.parse_input_event(ev)
+
+
+func _monkey_targets(s) -> Array:
+	## Rects worth clicking on the current screen (buttons), minus the ones that quit.
+	var out := []
+	if s is MainMenuScreen:
+		for i in 4:
+			out.append(s._row(i))
+		return out
+	for prop in s.get_property_list():
+		var v = s.get(prop["name"])
+		if v is Rect2 and v.size.x > 0:
+			out.append(v)
+		elif v is Dictionary and prop["name"] in ["btns", "rects"]:
+			for k in v:
+				if v[k] is Rect2 and not str(k) in ["quit", "p_quit"]:
+					out.append(v[k])
+	return out
+
+
+func _monkey_blocked(s, pos: Vector2) -> bool:
+	if s is MainMenuScreen and s._row(4).has_point(pos):
+		return true
+	if s is GameScreen:
+		for k in ["quit", "p_quit"]:
+			if s.rects.has(k) and s.rects[k].has_point(pos):
+				return true
+	return false
+
+
+func _monkey() -> void:
+	rng.seed = int(OS.get_environment("TEST_SEED")) if OS.get_environment("TEST_SEED") != "" else 1
+	stop_house = 99
+	var touch_mode: bool = main.touch.enabled
+	var end := Time.get_ticks_msec() + int((max_seconds - 8.0) * 1000)
+	var held := {}          # keycode -> frames left
+	var touches := {}       # index -> frames left
+	var bot_frames := 0
+	var events := 0
+	var screens_seen := {}
+	var next_log := 0
+	tlog("monkey start seed %d touch %s until %.0fs" % [rng.seed, touch_mode, max_seconds - 8.0])
+	while Time.get_ticks_msec() < end:
+		var s = main.screen
+		if Time.get_ticks_msec() > next_log:
+			next_log = Time.get_ticks_msec() + 10000
+			var where := "?" if s == null or not is_instance_valid(s) else str(s.get_script().get_global_name())
+			if s is GameScreen:
+				where += " house %d stage %s paused %s shop %s lose %s down %s" % [s.house, s.stage, s.paused, s.in_shop, s.lose, s.down]
+			tlog("monkey %d events, on %s, fps %d" % [events, where, Engine.get_frames_per_second()])
+		if s == null or not is_instance_valid(s):
+			await get_tree().process_frame
+			continue
+		screens_seen[s.get_class() if s.get_script() == null else s.get_script().get_global_name()] = true
+		# release held keys / touches
+		for k in held.keys():
+			held[k] -= 1
+			if held[k] <= 0:
+				key_event(k, false); held.erase(k)
+		for i in touches.keys():
+			touches[i] -= 1
+			if touches[i] <= 0:
+				touch(i, Vector2(rng.randf() * get_viewport().get_visible_rect().size.x, rng.randf() * get_viewport().get_visible_rect().size.y), false)
+				touches.erase(i)
+			elif rng.randf() < 0.5:
+				drag(i, Vector2(rng.randf() * get_viewport().get_visible_rect().size.x, rng.randf() * get_viewport().get_visible_rect().size.y))
+		# a bot sometimes plays for a while so later stages (boss, shop, lose) get visited
+		if s is GameScreen:
+			if bot_frames > 0:
+				bot_frames -= 1
+				if bot_frames == 0:
+					s.bot = Callable()
+			elif rng.randf() < 0.01:
+				bot_frames = rng.randi_range(200, 900)
+				s.bot = _bot
+				s.paused = false
+		elif s is MainMenuScreen:
+			main.dev_skip_hunt = rng.randf() < 0.5   # half the solo games skip to the escape
+		if bot_frames > 0 and rng.randf() < 0.7:
+			events += 1
+			await wait_frames(rng.randi_range(1, 5))
+			continue   # let the bot play, with fewer random inputs in between
+		var r := rng.randf()
+		# screens where Back / ESC closes the app
+		var in_main: bool = s is MainMenuScreen or (s is NameEntryScreen and not s.allow_back) \
+			or (s is CharSelectScreen and not s.allow_back)
+		if r < 0.30:
+			var k: int = MONKEY_KEYS[rng.randi() % MONKEY_KEYS.size()]
+			if not (in_main and k == KEY_ESCAPE) and not (bot_frames > 0 and k in [KEY_ESCAPE, KEY_M]) and not held.has(k):
+				if k in [KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_W, KEY_A, KEY_S, KEY_D, KEY_SHIFT] and rng.randf() < 0.6:
+					key_event(k, true); held[k] = rng.randi_range(5, 60)
+				else:
+					var uni := 0
+					var name := OS.get_keycode_string(k)
+					if name.length() == 1:
+						uni = name.to_lower().unicode_at(0)
+					key_event(k, true, uni, k == KEY_V and rng.randf() < 0.5); key_event(k, false, uni)
+		elif r < 0.40:
+			var letter := "abcdefghijklmnoprstuvwxyz0123456789"[rng.randi() % 35]   # no q: quits from the pause menu
+			key_event(OS.find_keycode_from_string(letter.to_upper()), true, letter.unicode_at(0))
+			key_event(OS.find_keycode_from_string(letter.to_upper()), false, letter.unicode_at(0))
+		elif r < 0.62:
+			var targets := _monkey_targets(s)
+			var pos: Vector2
+			if not targets.is_empty() and rng.randf() < 0.7:
+				pos = targets[rng.randi() % targets.size()].get_center()
+			else:
+				pos = Vector2(rng.randf() * GameData.WIN_W, rng.randf() * GameData.WIN_H)
+			if not _monkey_blocked(s, pos):
+				click(pos)
+		elif r < 0.80 and touch_mode:
+			var i := rng.randi_range(0, 2)
+			if not touches.has(i):
+				var vs := get_viewport().get_visible_rect().size
+				var tp := Vector2(rng.randf() * vs.x, rng.randf() * vs.y)
+				# taps on the on-screen buttons most of the time
+				if not main.touch.buttons.is_empty() and rng.randf() < 0.5:
+					tp = main.touch.buttons[rng.randi() % main.touch.buttons.size()]["pos"]
+				var board_pos: Vector2 = tp - main.board.position
+				if not _monkey_blocked(s, board_pos):
+					touch(i, tp, true); touches[i] = rng.randi_range(1, 40)
+		elif r < 0.81 and not in_main:
+			main._notification(NOTIFICATION_WM_GO_BACK_REQUEST)
+		elif r < 0.815:
+			main._notification([NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_APPLICATION_FOCUS_OUT,
+				NOTIFICATION_APPLICATION_RESUMED, NOTIFICATION_APPLICATION_FOCUS_IN][rng.randi() % 4])
+		elif r < 0.817:
+			DisplayServer.window_set_size(Vector2i(rng.randi_range(640, 2400), rng.randi_range(400, 1200)))
+		events += 1
+		await wait_frames(rng.randi_range(1, 5))
+	for k in held.keys():
+		key_event(k, false)
+	tlog("monkey: %d events, screens %s" % [events, screens_seen.keys()])
+	if main.screen is GameScreen:
+		tlog("monkey ended in house %d stage %s" % [main.screen.house, main.screen.stage])
+	await finish("ok monkey")
+
+
+# ── unit: online rules without a network ─────────────────────────────────────
+var unit_fail := []
+
+
+func check(ok: bool, what: String) -> void:
+	tlog(("ok    " if ok else "FAIL  ") + what)
+	if not ok:
+		unit_fail.append(what)
+
+
+func _fake_session(host: bool) -> NetSession:
+	## A session that is "connected" to a partner but has no network (not in the tree).
+	var ns := NetSession.new()
+	ns.is_host = host
+	ns.room = "UNIT"
+	ns.client_id = "me"
+	ns.partner = {"id": "friend", "name": "Friend", "character": {}}
+	ns._partner_peer = "peer1"
+	ns.link = "relay"
+	ns.last_heard = Time.get_ticks_msec() / 1000.0
+	return ns
+
+
+func _house_rows(g: GameScreen) -> Array:
+	var rows := []
+	for m in g.members:
+		rows.append([m["x"], m["y"], int(m["caught"])])
+	return rows
+
+
+func _unit() -> void:
+	var mm: MainMenuScreen = await wait_for(MainMenuScreen)
+	click(mm._row(0).get_center())          # solo game to get a GameScreen
+	var g: GameScreen = await wait_for(GameScreen)
+	await wait_frames(5)
+	# --- a long frame while sprinting fast must not pass through a wall ---
+	var wall := Vector2i(-1, -1)
+	for r in range(1, GameData.ROWS - 1):
+		for c in range(2, GameData.COLS - 2):
+			if GameData.LEVEL[r][c] == 1 and GameData.LEVEL[r][c - 1] == 0 and GameData.LEVEL[r][c + 1] == 0 \
+					and GameData.LEVEL[r][c - 2] == 0 and wall.x < 0:
+				wall = Vector2i(c, r)
+	g.upgrades["speed"] = 40
+	g._recompute_stats()
+	g.stamina = g.stamina_cap
+	g.px = wall.x - 1.5; g.py = wall.y; g.vx = g.px; g.vy = g.py
+	g.bot = func(_g): return [1.0, 0.0, true, []]
+	g._process(0.1)    # one 100 ms frame
+	g.bot = Callable()
+	check(g.px + 0.73 <= wall.x + 0.01, "a 100 ms frame at top speed stops at the wall (x %.2f, wall at %d)" % [g.px, wall.x])
+	g.upgrades["speed"] = 0
+	g._recompute_stats()
+	# --- guest side: house / world sync ---
+	g.is_host = false
+	g.synced = true
+	for i in 4:
+		g.members[i]["caught"] = true; g.members[i]["sold"] = true
+	var serial: int = g.house_serial
+	g._apply_house({"t": "house", "h": g.house, "n": serial, "reset": false, "s": "family", "m": _house_rows(g)})
+	check(g.members[0]["sold"] and g.members[3]["sold"] and g.members[3]["caught"], "resync keeps what the guest already sold")
+	g.down = true; g.hp = 0
+	g._apply_house({"t": "house", "h": g.house, "n": serial, "reset": false, "s": "family", "m": _house_rows(g)})
+	check(not g.down and g.hp == GameData.PLAYER_HP_MAX, "a guest still down when the house is back in the family stage gets up")
+	g.down = true; g.hp = 0
+	g._apply_house({"t": "house", "h": g.house, "n": serial + 1, "reset": false, "s": "family", "m": _house_rows(g)})
+	check(not g.members[0]["sold"] and not g.down and g.house_serial == serial + 1, "a new serial (restarted run, same house number) is a fresh house")
+	g._apply_house({"t": "house", "h": g.house, "reset": false, "s": "family", "m": _house_rows(g)})
+	check(g.house_serial == serial + 1, "a house message without a serial (PC host) keeps the serial")
+	var h0: int = g.house
+	var wrows := []
+	for m in g.members:
+		wrows.append([5.0, 6.0, 0, 1])
+	var w := {"t": "w", "h": h0 + 1, "n": serial + 7, "s": "escape", "l": 0, "lm": "", "m": wrows, "b": null}
+	g._apply_world(w)
+	check(g.house == h0, "a world update for another house waits for the house message first")
+	g.world_mismatch_since = Time.get_ticks_msec() / 1000.0 - 2.0
+	g._apply_world(w)
+	check(g.house == h0 + 1 and g.house_serial == serial + 7 and g.stage == "escape" and g.caught == GameData.TOTAL_MEMBERS,
+		"a lost house message is rebuilt from world updates")
+	g._apply_world({"t": "w", "h": g.house, "n": g.house_serial, "s": "escape", "l": 0, "lm": "", "m": wrows, "b": null})
+	check(is_equal_approx(g.members[0]["x"], 5.0), "world updates for the current house apply (positions on the map)")
+	# --- host side: a friend who is not reaching us is not a player ---
+	g.is_host = true
+	var ns := _fake_session(true)
+	g.online = ns
+	g.remote = {"id": "friend", "name": "Friend", "character": {}, "x": 3.0, "y": 3.0, "vx": 3.0, "vy": 3.0, "face": 1,
+		"moving": false, "hp": 5, "down": false, "shop": false, "seen": true}
+	check(g._players().size() == 2, "a connected friend counts as a player")
+	ns.lost = true; ns._partner_peer = ""
+	check(g._players().size() == 1, "a friend whose connection is lost does not count")
+	ns.lost = false; ns._partner_peer = "peer1"; ns.last_heard = Time.get_ticks_msec() / 1000.0 - 10.0
+	check(g._players().size() == 1, "a friend silent for 10 s (app in the background) does not count")
+	g.down = true
+	check(g._nearest_alive(3.0, 3.0) == null, "LF1 has nobody to chase while I am down and the friend is away")
+	g.down = false
+	g.online = null; g.remote = null
+	ns.free()
+	# --- session rules ---
+	var s2 := _fake_session(true)
+	s2._resume("peer2")
+	check(s2._incoming.any(func(e): return e.get("t") == "_resumed"), "a friend back on a new connection triggers a resync")
+	s2._incoming.clear()
+	s2._resume("peer2")
+	check(s2._incoming.is_empty(), "no resync when nothing changed")
+	s2.partner = null
+	check(not s2.can_start(), "START NOW waits for the code check")
+	s2._code_checked = true; s2.checking = true
+	check(not s2.can_start(), "START NOW waits while the check runs")
+	s2.checking = false
+	check(s2.can_start(), "START NOW once the room is open")
+	s2._check_until = Time.get_ticks_msec() / 1000.0 + 2.0
+	s2._handshake("peerX", {"t": "bad_version", "v": 2})
+	check(s2.error_kind == "taken", "a host answering the probe (any version) means the code is taken")
+	s2.free()
+	var s3 := NetSession.new()
+	check(NetSession.valid_room_code("DAVID7") and not NetSession.valid_room_code("ABC") and NetSession.normalize_room_code("da vid-7") == "DAVID7",
+		"room code rules")
+	s3.free()
+	g.is_host = true
+	await finish("ok unit" if unit_fail.is_empty() else "unit failed: " + ", ".join(unit_fail))

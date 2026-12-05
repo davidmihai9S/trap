@@ -129,7 +129,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	var k := key_pressed(event)
 	if k == KEY_ESCAPE or clicked(event, b_cancel):
 		_finish(false)
-	elif (k in [KEY_ENTER, KEY_KP_ENTER] or clicked(event, b_start)) and session.error == "" and not session.checking:
+	elif (k in [KEY_ENTER, KEY_KP_ENTER] or clicked(event, b_start)) and session.can_start():
 		_finish(true)     # start now; the friend can join mid-game
 	elif clicked(event, b_own) or k == KEY_O:
 		_open_entry()
@@ -185,4 +185,4 @@ func _draw() -> void:
 	Gfx.button(self, b_cancel, "CANCEL")
 	Gfx.button(self, b_own, "OWN CODE")
 	Gfx.button(self, b_copy, "COPY CODE")
-	Gfx.button(self, b_start, "START NOW", true)
+	Gfx.button(self, b_start, "START NOW", session.can_start())   # lit once the room is open

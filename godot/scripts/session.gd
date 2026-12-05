@@ -64,6 +64,7 @@ var _looking_since := 0.0   # guest: started looking for the host
 var _seen_anyone := false
 var _code_checked := false
 var _check_until := 0.0
+var _reprobe_at := 0.0
 var _lost_since := 0.0
 var _offline_since := 0.0
 var _retry_at := 0.0
@@ -105,6 +106,11 @@ func setup(p_name: String, p_character: Dictionary, host: bool, code := "") -> N
 	status = "Connecting to the online service..."
 	_connect()
 	return self
+
+
+func can_start() -> bool:
+	## Host: the room is open and nobody else turned out to be using the code.
+	return error == "" and not closed and _code_checked and not checking
 
 
 func connected() -> bool:
@@ -233,6 +239,10 @@ func _process(_delta: float) -> void:
 		else:
 			_fail("Lost the connection to %s." % who)
 			return
+	if _reprobe_at > 0.0 and now >= _reprobe_at:
+		_reprobe_at = 0.0
+		if checking and partner == null:
+			_probe_hosts(_remotes.keys())
 	if checking and now > _check_until:
 		checking = false
 		_update_status()
@@ -304,20 +314,29 @@ func _on_presence(joined: Array, left: Array) -> void:
 		if pid != _client.peer_id and not _remotes.has(pid):
 			others.append(pid)
 	if is_host and not _code_checked:
-		# First look at the room: ask anyone already here whether they are hosting
-		# it too. A host answers room_taken; guests waiting for us ignore it.
+		# First look at the room: is anyone already here hosting it? We send a hello
+		# with version 0: every host (any version, PC or phone) answers bad_version,
+		# guests ignore hellos. Then, a second time in case they had not seen us yet.
 		_code_checked = true
 		if not others.is_empty():
 			checking = true
 			_check_until = _now() + TAKEN_CHECK
-			for pid in others:
-				_client.send_to(pid, {"t": "host_check", "game": GAME_ID, "id": client_id})
+			_probe_hosts(others)
+			_reprobe_at = _now() + 0.8
 	for pid in others:
 		_remote_joined(pid)
 	for pid in left:
 		if _remotes.has(pid):
 			_remote_left(pid)
 	_update_status()
+
+
+func _probe_hosts(pids: Array) -> void:
+	var probe := _hello("hello")
+	probe["v"] = 0          # never a real version: hosts answer bad_version
+	probe["role"] = "guest"
+	for pid in pids:
+		_client.send_to(pid, probe)
 
 
 func _remote_joined(pid: String) -> void:
@@ -352,11 +371,14 @@ func _lose_partner(reason: String) -> void:
 
 
 func _resume(pid: String) -> void:
+	## The partner is reachable again, possibly on a new connection. Anything sent to
+	## the old one may be lost, so the game resyncs (host: house + world).
+	var changed := pid != _partner_peer
 	_partner_peer = pid
 	_old_partner_peer = ""
 	link = "relay"
 	last_heard = _now()
-	if lost:
+	if lost or changed:
 		lost = false
 		_out.clear(); _out_keys.clear()
 		_incoming.append({"t": "_resumed"})
@@ -399,8 +421,9 @@ func _handshake(from: String, data: Dictionary) -> void:
 	if kind == "host_check":
 		if is_host and gid != client_id:
 			_client.send_to(from, {"t": "room_taken", "game": GAME_ID, "id": client_id})
-	elif kind == "room_taken":
-		if is_host and partner == null and gid != client_id and _now() < _check_until + 10.0:
+	elif kind in ["room_taken", "bad_version"] and is_host:
+		# a host answered our probe (room_taken: 3.1 hosts answering host_check)
+		if partner == null and gid != client_id and _now() < _check_until + 10.0:
 			error_kind = "taken"
 			_fail("Someone else is already using the code %s. Pick a different one." % room)
 	elif kind == "hello" and is_host:

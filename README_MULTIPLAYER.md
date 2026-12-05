@@ -61,11 +61,14 @@ firewall blocks it, and whenever a phone is playing) plus the ping.
 * Two players max; a third person using the code gets "room full". Both players need
   the same game version (it is checked during the handshake).
 * Players are recognised by a game id, not by their Metered connection, so a player
-  who reconnects (new connection) takes their old place. When a host opens a room it
-  asks anyone already in the channel whether they are hosting it (`host_check` →
-  `room_taken`), which is how a code that is already in use is spotted.
-* The Python version can join rooms with random codes; it only accepts six-character
-  codes without 0, 1, I and O, so give a Python player a random code.
+  who reconnects (new connection) takes their old place, and the host then sends the
+  house and world again. Each house the host starts has a serial number, so a guest
+  who missed a new house or a restarted run while reconnecting catches up.
+* When a host opens a room it sends anyone already in the channel a `hello` with
+  version 0. Every host, of any version (Godot or Python), answers `bad_version`, and
+  guests ignore hellos, so an answer means the code is already being hosted.
+* Room codes are 4 to 12 letters or numbers (random ones are six characters without 0,
+  1, I and O). The Python version accepts the same codes.
 
 The publishable Metered key is embedded in `p2p_client.py`. In the Metered dashboard,
 allow its channel access for `trap-game-*` with `subscribe`, `publish`, `presence`

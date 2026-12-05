@@ -22,6 +22,8 @@ var synced := true
 var remote = null                        # the other player (Dictionary) when online
 var stage := "family"
 var house := 1
+var house_serial := 0      # +1 for every house the host starts (restarts too); guests track it
+var world_mismatch_since := 0.0
 var members: Array = []
 var caught := 0
 var progress := 0
@@ -234,11 +236,18 @@ func _spawn_particles(gx: float, gy: float, c: Array, n := 26) -> void:
 
 
 func _players() -> Array:
-	## [x, y, down, who] for everyone in the game; who is "me" or "remote".
+	## [x, y, down, who] for everyone in the game; who is "me" or "remote". A friend
+	## whose game is not reaching us (app in the background, connection lost) is
+	## left out: their position is frozen, so they must not catch the family, scare
+	## it or draw LF1 until they are back.
 	var out := [[px, py, down, "me"]]
-	if remote != null and not remote.get("shop", false):
+	if _remote_active() and not remote.get("shop", false):
 		out.append([remote["x"], remote["y"], remote.get("down", false), "remote"])
 	return out
+
+
+func _remote_active() -> bool:
+	return remote != null and online != null and online.connected() and online.silent_for() < 4.0
 
 
 func _reset_player() -> void:
@@ -259,7 +268,7 @@ func _house_msg(reset: bool) -> Dictionary:
 	var rows := []
 	for m in members:
 		rows.append([snappedf(m["x"], 0.01), snappedf(m["y"], 0.01), int(m["caught"])])
-	return {"t": "house", "h": house, "reset": reset, "s": stage, "m": rows}
+	return {"t": "house", "h": house, "n": house_serial, "reset": reset, "s": stage, "m": rows}
 
 
 func _world_msg() -> Dictionary:
@@ -269,11 +278,12 @@ func _world_msg() -> Dictionary:
 	var rows := []
 	for m in members:
 		rows.append([snappedf(m["x"], 0.01), snappedf(m["y"], 0.01), int(m["fleeing"]), int(m["caught"])])
-	return {"t": "w", "s": stage, "h": house, "l": int(lose), "lm": loss_msg, "m": rows, "b": b}
+	return {"t": "w", "s": stage, "h": house, "n": house_serial, "l": int(lose), "lm": loss_msg, "m": rows, "b": b}
 
 
 func _start_house(index: int, announce := "") -> void:
 	house = maxi(1, index)
+	house_serial += 1
 	members = D.new_family()
 	stage = "family"
 	lf1 = null; lf1_hp = 0
@@ -318,18 +328,33 @@ func _apply_house(msg: Dictionary) -> void:
 	if not (rows is Array) or rows.size() != D.FAMILY.size():
 		return
 	var new_house := maxi(1, int(D.num(msg.get("h"), 1, 1, 10000)))
-	# fresh: a new house (or our first one). Otherwise this is a resync after a
-	# reconnect: keep our position and only fix what changed.
-	var fresh: bool = msg.get("reset", false) or not synced or new_house != house
+	var n = msg.get("n")     # house serial (PC hosts don't send it)
+	var new_serial := int(n) if (n is int or n is float) else -1
+	# fresh: a new house, a restarted run or our first house. Otherwise this is a
+	# resync after a reconnect: keep our position and what we already sold.
+	var fresh: bool = msg.get("reset", false) or not synced or new_house != house \
+		or (new_serial >= 0 and new_serial != house_serial)
+	if new_serial >= 0:
+		house_serial = new_serial
+	world_mismatch_since = 0.0
 	if fresh:
 		_reset_player()
 	house = new_house
-	var ms := []
-	for i in D.FAMILY.size():
-		var r = rows[i]
-		if r is Array and r.size() >= 2:
-			ms.append(D.new_member(D.FAMILY[i], D.num(r[0], 1.0), D.num(r[1], 1.0), bool(r[2]) if r.size() > 2 else false))
-	members = ms if ms.size() == D.FAMILY.size() else D.new_family()
+	if fresh or members.size() != D.FAMILY.size():
+		var ms := []
+		for i in D.FAMILY.size():
+			var r = rows[i]
+			if r is Array and r.size() >= 2:
+				ms.append(D.new_member(D.FAMILY[i], D.num(r[0], 1.0), D.num(r[1], 1.0), bool(r[2]) if r.size() > 2 else false))
+		members = ms if ms.size() == D.FAMILY.size() else D.new_family()
+	else:
+		for i in members.size():
+			var r = rows[i]
+			if r is Array and r.size() >= 2:
+				var m: Dictionary = members[i]
+				m["x"] = D.num(r[0], m["x"]); m["y"] = D.num(r[1], m["y"])
+				if r.size() > 2:
+					m["caught"] = bool(r[2])
 	var st = msg.get("s")
 	if not (st in ["family", "escape", "outside", "boss", "postboss"]):
 		st = "family"
@@ -338,6 +363,8 @@ func _apply_house(msg: Dictionary) -> void:
 		stage = "family"
 	if st != stage:
 		_enter_stage(st, false)
+	if stage == "family" and down:   # knocked down in a run the host has since restarted
+		down = false; hp = D.PLAYER_HP_MAX
 	_recount()
 	if fresh:
 		_say("House %d: trap the family!" % house, 2.5)
@@ -345,8 +372,28 @@ func _apply_house(msg: Dictionary) -> void:
 
 
 func _apply_world(msg: Dictionary) -> void:
-	if not synced or int(D.num(msg.get("h"), 0, 0, 10000)) != house:
-		return   # a new house is on its way
+	if not synced:
+		return
+	var n = msg.get("n")
+	var mismatch: bool = int(D.num(msg.get("h"), 0, 0, 10000)) != house \
+		or ((n is int or n is float) and int(n) != house_serial)
+	if mismatch:
+		# A new house is on its way (it comes in the same batch). If it still has not
+		# arrived after a while it was lost during a reconnect: rebuild from this.
+		var now := Time.get_ticks_msec() / 1000.0
+		if world_mismatch_since == 0.0:
+			world_mismatch_since = now
+			return
+		if now - world_mismatch_since < 1.5:
+			return
+		var wrows = msg.get("m")
+		if not (wrows is Array) or wrows.size() != D.FAMILY.size():
+			return
+		var rows3 := []
+		for r in wrows:
+			rows3.append([r[0], r[1], r[3]] if r is Array and r.size() >= 4 else [1.0, 1.0, false])
+		_apply_house({"t": "house", "h": msg.get("h"), "n": n, "reset": true, "s": msg.get("s"), "m": rows3})
+	world_mismatch_since = 0.0
 	var st = msg.get("s")
 	if st in ["family", "escape", "outside", "boss", "postboss"] and st != stage:
 		_enter_stage(st, false)
@@ -855,9 +902,14 @@ func _process(delta: float) -> void:
 				if stamina < 10:
 					spd *= 0.7
 			if is_moving:
+				# in steps of at most 0.3 tiles: one long frame (a hitch) while sprinting
+				# with speed upgrades must not jump over a wall
 				var step := spd * fs
-				if _can_move(px + dx * step, py): px += dx * step
-				if _can_move(px, py + dy * step): py += dy * step
+				var n := maxi(1, ceili(step / 0.3))
+				var sub := step / n
+				for i in n:
+					if _can_move(px + dx * sub, py): px += dx * sub
+					if _can_move(px, py + dy * sub): py += dy * sub
 				moving = true
 				var frac := spd / maxf(0.001, sprint_speed)
 				leg_s = sin(tick * 0.5) * frac * 1.8
