@@ -718,6 +718,30 @@ func _unit() -> void:
 	g.down = false
 	g.online = null; g.remote = null
 	ns.free()
+	# --- guest: who did it, when both players have the same name ---
+	var gs := _fake_session(false)
+	g.is_host = false
+	g.online = gs
+	var mem: Dictionary = g.members[5]
+	mem["caught"] = false
+	gs._incoming = [{"t": "ev", "k": "caught", "mid": mem["id"], "by": g.player_name, "g": 0}]
+	g._network_in()
+	check(g.popup_msg.begins_with(g.player_name + " trapped"), "the host's catch shows the host's name even when it matches ours (%s)" % g.popup_msg)
+	mem["caught"] = false
+	gs._incoming = [{"t": "ev", "k": "caught", "mid": mem["id"], "by": g.player_name, "g": 1}]
+	g._network_in()
+	check(g.popup_msg.begins_with("You trapped"), "our own catch shows You")
+	mem["caught"] = false
+	gs._incoming = [{"t": "ev", "k": "caught", "mid": mem["id"], "by": "Someone"}]
+	g._network_in()
+	check(g.popup_msg.begins_with("Someone trapped"), "a PC host's event without g still works")
+	g.online = null
+	g.is_host = true
+	gs.free()
+	var long_name := "W".repeat(60)
+	var fitted := Gfx.fit(long_name, Gfx.S_SMALL, 200)
+	check(fitted.ends_with("…") and Gfx.text_size(fitted, Gfx.S_SMALL).x <= 200 and Gfx.fit("Bob", Gfx.S_SMALL, 200) == "Bob",
+		"long text is shortened to fit")
 	# --- session rules ---
 	var s2 := _fake_session(true)
 	s2._resume("peer2")
@@ -740,4 +764,12 @@ func _unit() -> void:
 		"room code rules")
 	s3.free()
 	g.is_host = true
+	# the objective banner fades while the player stands under it
+	g.px = 13.0; g.py = 1.0; g.vx = g.px; g.vy = g.py
+	await wait_frames(40)
+	check(g.banner_alpha < 0.4, "the banner fades while the player is under it (alpha %.2f)" % g.banner_alpha)
+	await shot("unit_banner_fade")
+	g.px = 13.0; g.py = 12.0; g.vx = g.px; g.vy = g.py
+	await wait_frames(40)
+	check(g.banner_alpha > 0.9, "the banner comes back when the player leaves (alpha %.2f)" % g.banner_alpha)
 	await finish("ok unit" if unit_fail.is_empty() else "unit failed: " + ", ".join(unit_fail))

@@ -22,6 +22,7 @@ var synced := true
 var remote = null                        # the other player (Dictionary) when online
 var stage := "family"
 var house := 1
+var banner_alpha := 1.0   # the objective banner fades while a player is under it
 var house_serial := 0      # +1 for every house the host starts (restarts too); guests track it
 var world_mismatch_since := 0.0
 var members: Array = []
@@ -447,7 +448,7 @@ func _trap_member(m: Dictionary, by_me: bool) -> void:
 	_spawn_particles(m["x"], m["y"], m["col"])
 	_shake(3, 8)
 	var who = player_name if by_me else (partner_name() if partner_name() != null else "Your friend")
-	_net_send({"t": "ev", "k": "caught", "mid": m["id"], "by": who})
+	_net_send({"t": "ev", "k": "caught", "mid": m["id"], "by": who, "g": int(not by_me)})   # g: the guest did it
 	if online == null and not Save.data.get("skip_cutscenes", false):
 		pending_cutscene = m
 	_popup("%s trapped %s!" % [who, m["name"]] if online != null else "%s has been trapped. Sell them later." % m["name"], 3.0)
@@ -476,7 +477,7 @@ func _damage_lf1(amount: int, by_me: bool) -> void:
 	var who = "You" if by_me else (partner_name() if partner_name() != null else "Your friend")
 	_say("%s hit LF1 for %d!" % [who, amount], 1.2)
 	_shake(3, 6)
-	_net_send({"t": "ev", "k": "boss_hit", "by": player_name if by_me else who, "dmg": amount})
+	_net_send({"t": "ev", "k": "boss_hit", "by": player_name if by_me else who, "g": int(not by_me), "dmg": amount})
 	if lf1_hp <= 0:
 		_enter_stage("postboss")
 		_save_run("boss_win", true)
@@ -1095,16 +1096,22 @@ func _network_in() -> void:
 		elif t == "ev" and not is_host:
 			var k = msg.get("k")
 			var by := str(msg.get("by", "Your friend")).substr(0, 24)
+			# "g" says whether we (the guest) did it; PC hosts don't send it, so fall back
+			# to the name (wrong only when both players have the same name)
+			var g = msg.get("g")
+			var mine: bool = (int(g) == 1) if (g is int or g is float) else (by == player_name)
+			if mine:
+				by = "You"
 			if k == "caught":
 				for m in members:
 					if m["id"] == msg.get("mid"):
 						m["caught"] = true
 						_recount()
 						_spawn_particles(m["x"], m["y"], m["col"]); _shake(3, 8)
-						_popup("%s trapped %s!" % ["You" if by == player_name else by, m["name"]], 3.0)
+						_popup("%s trapped %s!" % [by, m["name"]], 3.0)
 						break
 			elif k == "boss_hit":
-				_say("%s hit LF1 for %d!" % ["You" if by == player_name else by, int(D.num(msg.get("dmg"), 1, 0, 99))], 1.2)
+				_say("%s hit LF1 for %d!" % [by, int(D.num(msg.get("dmg"), 1, 0, 99))], 1.2)
 				_shake(3, 6)
 		elif is_host and remote != null:
 			if t == "claim":
@@ -1311,7 +1318,9 @@ func _draw_hud(ci: CanvasItem) -> void:
 	ci.draw_line(Vector2(0, HUD), Vector2(D.WIN_W, HUD), Gfx.col(D.C_WALL_T), 2)
 	var tsz := Gfx.text(ci, "House %d" % house, Vector2(10, 4 if big else 6), Gfx.S_TITLE, Gfx.col(D.C_YELLOW))
 	var who: String = "Trapper: " + player_name + ("  +  " + str(partner_name()) if remote != null else "")
-	Gfx.text(ci, who, Vector2(24 + tsz.x, 10) if big else Vector2(10, 30), Gfx.S_SMALL, Gfx.col([160, 200, 255]))
+	var who_pos := Vector2(24 + tsz.x, 10) if big else Vector2(10, 30)
+	who = Gfx.fit(who, Gfx.S_SMALL, D.WIN_W / 2 - 150 - who_pos.x)   # long names: stop before the progress bar
+	Gfx.text(ci, who, who_pos, Gfx.S_SMALL, Gfx.col([160, 200, 255]))
 	_bar(ci, Rect2(12, 48, 120, 8), float(hp) / D.PLAYER_HP_MAX, [255, 110, 110], D.C_WHITE, 4)
 	Gfx.text(ci, "DOWN" if down else "HP %d/%d" % [hp, D.PLAYER_HP_MAX], Vector2(138, 43), Gfx.S_SMALL, Gfx.col([255, 185, 185]))
 	var bh := 26 if big else 18
@@ -1374,19 +1383,28 @@ func _draw_stage_banner(ci: CanvasItem) -> void:
 	}
 	if not titles.has(stage):
 		return
-	var pulse := 170 + int(50 * (0.5 + 0.5 * sin(tick * 0.12)))
 	var bw := minf(D.WIN_W - 120, 720)
 	var bh := 68.0 if Gfx.big_ui else 54.0
 	var box := Rect2(D.WIN_W / 2 - bw / 2, HUD + 6, bw, bh)
-	Gfx.rrect(ci, box, Color(12 / 255.0, 10 / 255.0, 18 / 255.0, 170 / 255.0), 12)
-	Gfx.rrect(ci, box, Gfx.col([255, 220, 120], pulse), 12, 2)
-	Gfx.text_center(ci, titles[stage][0], D.WIN_W / 2, box.position.y + 6, Gfx.S_TITLE, Gfx.col([255, 230, 140]))
-	Gfx.text_center(ci, titles[stage][1], D.WIN_W / 2, box.position.y + (38 if Gfx.big_ui else 30), Gfx.S_SMALL, Gfx.col([210, 210, 230]))
+	# The banner covers the top rows of the map, where everyone starts: fade it out
+	# while a player is underneath so they stay visible.
+	var area := Rect2(box.position.x - 24, box.position.y - 24, box.size.x + 48, box.size.y + 90)
+	var under := area.has_point(Vector2(vx * T + T / 2, vy * T + HUD + T / 2))
+	if remote != null and remote["seen"]:
+		under = under or area.has_point(Vector2(remote["vx"] * T + T / 2, remote["vy"] * T + HUD + T / 2))
+	banner_alpha = lerpf(banner_alpha, 0.22 if under else 1.0, 0.12)
+	var a := banner_alpha
+	var pulse := 170 + int(50 * (0.5 + 0.5 * sin(tick * 0.12)))
+	Gfx.rrect(ci, box, Color(12 / 255.0, 10 / 255.0, 18 / 255.0, 170 / 255.0 * a), 12)
+	Gfx.rrect(ci, box, Gfx.col([255, 220, 120], pulse * a), 12, 2)
+	Gfx.text_center(ci, titles[stage][0], D.WIN_W / 2, box.position.y + 6, Gfx.S_TITLE, Gfx.col([255, 230, 140], 255 * a))
+	Gfx.text_center(ci, titles[stage][1], D.WIN_W / 2, box.position.y + (38 if Gfx.big_ui else 30), Gfx.S_SMALL, Gfx.col([210, 210, 230], 255 * a))
 	if stage_msg_timer > 0 and stage_msg != "":
 		var ms := Gfx.text_size(stage_msg, Gfx.S_MED)
 		var y := box.end.y + 6
-		ci.draw_rect(Rect2(D.WIN_W / 2 - ms.x / 2 - 12, y, ms.x + 24, ms.y + 10), Color(10 / 255.0, 8 / 255.0, 16 / 255.0, 190 / 255.0))
-		Gfx.text_center(ci, stage_msg, D.WIN_W / 2, y + 5, Gfx.S_MED, Gfx.col([255, 230, 160]))
+		var ma := maxf(a, 0.55)   # messages ("LF1 hit you!") matter more: fade less
+		ci.draw_rect(Rect2(D.WIN_W / 2 - ms.x / 2 - 12, y, ms.x + 24, ms.y + 10), Color(10 / 255.0, 8 / 255.0, 16 / 255.0, 190 / 255.0 * ma))
+		Gfx.text_center(ci, stage_msg, D.WIN_W / 2, y + 5, Gfx.S_MED, Gfx.col([255, 230, 160], 255 * ma))
 
 
 func _draw_final_hint(ci: CanvasItem) -> void:

@@ -60,6 +60,21 @@ static func text(ci: CanvasItem, s: String, pos: Vector2, size: int, color: Colo
 	return f.get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, px)
 
 
+static func fit(s: String, size: int, max_w: float) -> String:
+	## s, shortened with "…" so it is at most max_w wide.
+	if text_size(s, size).x <= max_w:
+		return s
+	var lo := 0
+	var hi := s.length()
+	while lo < hi:   # longest prefix that fits with the ellipsis
+		var mid := (lo + hi + 1) / 2
+		if text_size(s.substr(0, mid) + "…", size).x <= max_w:
+			lo = mid
+		else:
+			hi = mid - 1
+	return s.substr(0, lo).strip_edges() + "…"
+
+
 static func text_center(ci: CanvasItem, s: String, cx: float, y: float, size: int, color: Color) -> void:
 	var w := text_size(s, size).x
 	text(ci, s, Vector2(cx - w / 2.0, y), size, color)
